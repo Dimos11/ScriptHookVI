@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include "scan.h"
 
-#define SHVI_VERSION "0.9.0"
+#define SHVI_VERSION "0.9.1"
 #define EXPORT extern "C" __declspec(dllexport)
 
 typedef uint64_t u64; typedef uint8_t u8;
@@ -267,7 +267,7 @@ static bool AllocRelayPage()
 static u8* RelayAlloc(size_t n) { u8* r = g_relayPage + g_relayUsed; g_relayUsed += (n + 15) & ~(size_t)15; return g_relayUsed <= 0x10000 ? r : nullptr; }
 
 // ---------------------------------------------------------------------------------------------- survey (trace)
-struct RetFrame { NativeRec* rec; NativeCtx* ctx; u64 orig; u64* slot; int sample; int event; };
+struct RetFrame { NativeRec* rec; u64* ret; u64 orig; u64* slot; int sample; int event; };   // ret: the result buffer, read when the call was made
 // Chronological record of the calls to natives that are called only now and then (the interesting ones:
 // "the player picked up a weapon", "the wanted level changed"), with arguments and results.
 struct Event { DWORD ms; NativeRec* rec; int32_t argc; u64 a[24]; u64 r[4]; LONG haveRet; };
@@ -276,7 +276,15 @@ static Event* g_events; static volatile LONG g_eventCount; static DWORD g_startM
 struct RetStack { int n; RetFrame f[32]; };
 static DWORD g_tls = TLS_OUT_OF_INDEXES;
 
-static void CopyQwords(u64* dst, const u64* src, int n) { __try { for (int i = 0; i < n; ++i) dst[i] = src[i]; } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+// Many natives are called without a result buffer (or without arguments): that pointer is null. Checking it
+// first matters: a fault here is caught, but it happens tens of times a second, and a runtime that reports
+// every exception (larp writes each one to its log with a stack) pays for all of them.
+static bool CopyQwords(u64* dst, const u64* src, int n)
+{
+    if ((u64)src < 0x10000 || n <= 0) return false;
+    __try { for (int i = 0; i < n; ++i) dst[i] = src[i]; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return true;
+}
 
 // Called by the return stub with the stack pointer it was entered with. Returns the real return address.
 static u64 OnNativeReturn(u64 rsp)
@@ -285,8 +293,8 @@ static u64 OnNativeReturn(u64 rsp)
     while (st && st->n > 0) {
         RetFrame& f = st->f[--st->n];
         if ((u64)(f.slot + 1) == rsp) {
-            if (!f.rec->haveRet[f.sample]) { CopyQwords(f.rec->r[f.sample], f.ctx->ret, 4); f.rec->haveRet[f.sample] = 1; }
-            if (f.event >= 0) { CopyQwords(g_events[f.event].r, f.ctx->ret, 4); g_events[f.event].haveRet = 1; }
+            if (!f.rec->haveRet[f.sample]) f.rec->haveRet[f.sample] = CopyQwords(f.rec->r[f.sample], f.ret, 4) ? 1 : 0;
+            if (f.event >= 0) g_events[f.event].haveRet = CopyQwords(g_events[f.event].r, f.ret, 4) ? 1 : 0;
             return f.orig;
         }
     }
@@ -312,10 +320,15 @@ static LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
             int s = r->samples == 0 ? 0 : 1;                               // first call, and the latest one
             NativeCtx* ctx = (NativeCtx*)c->Rcx;
             r->tid = GetCurrentThreadId();
-            __try {
+            u64* ret = nullptr;
+            if ((u64)ctx < 0x10000) r->argc[s] = -999;                      // no context at all: nothing to read
+            else __try {
                 r->caller = *(u64*)c->Rsp;
                 r->argc[s] = ctx->argc;
-                for (int i = 0; i < 6; ++i) r->a[s][i] = ctx->args[i];
+                ret = ctx->ret;
+                int na = ctx->argc < 0 ? 0 : (ctx->argc > 6 ? 6 : ctx->argc);
+                for (int i = 0; i < 6; ++i) r->a[s][i] = 0;
+                if ((u64)ctx->args >= 0x10000) for (int i = 0; i < na; ++i) r->a[s][i] = ctx->args[i];
             } __except (EXCEPTION_EXECUTE_HANDLER) { r->argc[s] = -999; }
             InterlockedIncrement(&r->samples);
             int ev = -1;
@@ -328,13 +341,13 @@ static LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
                     CopyQwords(e.a, ctx->args, na);
                 }
             }
-            if (cfg_traceReturns && cfg_trace && r->argc[s] != -999) {
+            if (cfg_traceReturns && cfg_trace && r->argc[s] != -999 && (u64)ret >= 0x10000) {   // no buffer, no result to record
                 RetStack* st = (RetStack*)TlsGetValue(g_tls);
                 if (!st) { st = (RetStack*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(RetStack)); TlsSetValue(g_tls, st); }
                 if (st && st->n < 32) {
                     r->haveRet[s] = 0;
                     RetFrame& f = st->f[st->n++];
-                    f.rec = r; f.ctx = ctx; f.slot = (u64*)c->Rsp; f.orig = *f.slot; f.sample = s; f.event = ev;
+                    f.rec = r; f.ret = ret; f.slot = (u64*)c->Rsp; f.orig = *f.slot; f.sample = s; f.event = ev;
                     *f.slot = (u64)g_retStub;
                 }
             }
@@ -661,7 +674,10 @@ static DWORD WINAPI Worker(void*)
             RemoveTick(); activeRounds = 0; lastTickSeen = GetTickCount();
             if (!surveying) { surveying = true; start = GetTickCount(); }
         }
-        if (surveying && g_tickRec && GetTickCount() - start > (DWORD)cfg_traceMinutes * 60000 && GetTickCount() - lastTickSeen < 3000) {
+        // With tracing the survey runs for trace_minutes; without it its only job is to find the tick, and
+        // every round costs the game a breakpoint per native it calls, so it ends a minute after the tick works.
+        DWORD surveyMs = cfg_trace ? (DWORD)cfg_traceMinutes * 60000 : 60000;
+        if (surveying && g_tickRec && GetTickCount() - start > surveyMs && GetTickCount() - lastTickSeen < 3000) {
             surveying = false; DisarmAll();
             if (cfg_trace) DumpTrace(rounds);
             Log("survey finished after %d rounds", rounds);
