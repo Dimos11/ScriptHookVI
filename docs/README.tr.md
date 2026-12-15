@@ -8,13 +8,18 @@
 
 > Bu çeviri İngilizce README'den yapılmıştır; çelişki olursa İngilizce sürüm geçerlidir.
 
-ScriptHookVI, Windows'ta **darner** veya **larp** çalışma ortamı (ikisi de test edildi ve destekleniyor) altında çalışan **GTA VI** (Xbox oyun sürümü **930.048.020**)
+ScriptHookVI, Windows'ta **darner**, **larp** veya **VIctory Bogdy** çalışma ortamı altında çalışan **GTA VI** (Xbox oyun sürümü **930.048.020**)
 için bir script hook'tur. GTA V'teki ScriptHookV gibi çalışır: oyunun script native'lerini çalışma anında bulur,
 modlarınızı oyunun kendi script iş parçacığında çalıştırır ve onlara ScriptHookV tarzı bir C++ API sunar
 (`scriptRegister`, `WAIT`, `nativeInit` / `nativePush64` / `nativeCall`, `invoke<>` ...).
 
 İlk mod olarak **NativeTrainerVI** ile birlikte gelir: İngilizce, Türkçe, Almanca, İspanyolca ve Rusça
-dillerinde kullanılabilen, oyun içi bir trainer menüsü (F4).
+dillerinde kullanılabilen, **Lua modlarını** da çalıştıran, oyun içi bir trainer menüsü (F4).
+
+0.10'dan beri hook, [ViceHook](https://github.com/0x000NULL/vicehook)'un (MIT) özelliklerini taşır: ekrana
+çizim, bir native konsolu (F11), spawn, araç parçaları, harita işaretleri, hikâye akışı, gamepad girişi ve
+`sdk/natives.h` içinde 6.829 native'in tamamının adı. ViceHook'un SDK'sı için yazılmış modlar ScriptHookVI ile
+değişiklik yapmadan derlenir ve ikisi de kuruluysa ScriptHookVI, ViceHook ile yan yana çalışır.
 
 > 👩‍💻 **Mod mu yazıyorsunuz?** **[Mod geliştirici rehberini (docs/DEVELOPING.md)](DEVELOPING.md)** okuyun.
 
@@ -66,9 +71,10 @@ Bilinmesi gerekenler:
 | --- | --- | --- |
 | **darner** | ✅ test edildi, çalışıyor | oyun klasöründe `xinput1_4.dll` |
 | **[larp](https://github.com/larpcity/larp)** (v1.2.3 ile test edildi) | ✅ test edildi, çalışıyor | `larp.exe`'nin yanında `winmm.dll` |
+| **VIctory Bogdy** (launcher v2.4.0 ile test edildi) | ✅ hook yükleniyor ve modlar çalışıyor (birlikte gelen ViceHook'un yanında da) | `victory-amd.exe`'nin yanında `winmm.dll` |
 
-Script hook'un kendisi (`ScriptHookVI.dll`), modlar ve ayarlar ikisinde de aynıdır; yalnızca küçük yükleyici
-farklıdır. İki yükleyici aynı anda kurulu olabilir.
+Script hook'un kendisi (`ScriptHookVI.dll`), modlar ve ayarlar hepsinde aynıdır; yalnızca küçük yükleyici
+farklıdır. Tüm yükleyiciler aynı anda kurulu olabilir.
 
 ## Kurulum
 
@@ -81,24 +87,30 @@ farklıdır. İki yükleyici aynı anda kurulu olabilir.
    <game>\ScriptHookVI.dll                           the script hook
    <game>\mods\ScriptHookVI\ScriptHookVI.ini         settings
    <game>\mods\NativeTrainerVI\NativeTrainerVI.asi   the trainer mod
-   <game>\larp\winmm.dll                             loader for larp (see step 3)
+   <game>\mods\NativeTrainerVI\scripts\hello\       an example Lua mod
+   <game>\winmm\winmm.dll                            loader for larp and VIctory Bogdy (see step 3)
+   <game>\licenses\                                  licences of the code ScriptHookVI includes
    ```
 
-3. **Yalnızca larp:** `<game>\larp\winmm.dll` dosyasını `larp.exe`'nin yanına (larp'ın `bin` klasörüne)
-   taşıyın. darner kullanıyorsanız bu adımı atlayın.
+3. **larp:** `<game>\winmm\winmm.dll` dosyasını `larp.exe`'nin yanına (larp'ın `bin` klasörüne) taşıyın.
+   **VIctory Bogdy:** `<game>\winmm\winmm.dll` dosyasını `victory-amd.exe`'nin yanına kopyalayın; bu dosya
+   `%LOCALAPPDATA%\VIctoryBogdy\launcher\versions\<version>\` içindedir (örneğin `v2.4.0`). Her launcher
+   güncellemesi yeni bir sürüm klasörü getirir: `winmm.dll`'i yeniden onun içine kopyalayın. ScriptHookVI.dll
+   ve `mods` klasörü oyun klasöründe (VIctory'nin oyunu çalıştırdığı klasörde) kalır; yükleyici bu klasörü
+   VIctory'nin komut satırından bulur. darner kullanıyorsanız bu adımı atlayın.
 4. Oyunu her zamanki gibi başlatın. Birkaç saniye sonra sol üst köşede *"ScriptHookVI yüklendi · trainer
    menüsü: F4"* satırı görünür. Trainer, oyun dünyasına girdiğinizde çalışır.
 
 `xinput1_4.dll`, `darner.exe`'nin açılışta zaten yüklediği küçük bir vekil dosyadır; her XInput çağrısını
-Windows'un kendi `xinput1_4.dll`'ine iletir ve `ScriptHookVI.dll`'i yükler. `winmm.dll` aynı işi larp için
-yapar: larp, `larp.exe`'nin yanına konan `winmm.dll`'i mod olarak yükler; bu dosya her çağrıyı Windows'un
+Windows'un kendi `xinput1_4.dll`'ine iletir ve `ScriptHookVI.dll`'i yükler. `winmm.dll` aynı işi larp ve
+VIctory Bogdy için yapar: ikisi de exe'lerinin yanına konan `winmm.dll`'i yükler; bu dosya her çağrıyı Windows'un
 kendi `winmm.dll`'ine iletir ve `ScriptHookVI.dll`'i oyun klasöründen yükler. Hiçbir oyun dosyası değiştirilmez
 ya da üzerine yazılmaz.
 
 ## Kaldırma
 
-`<game>\xinput1_4.dll` dosyasını (darner) ya da `larp.exe`'nin yanındaki `winmm.dll` dosyasını (larp) silin.
-Tek başına bu, her şeyi devre dışı bırakır. Tamamen kaldırmak için
+`<game>\xinput1_4.dll` dosyasını (darner) ya da `larp.exe`'nin (larp) veya `victory-amd.exe`'nin
+(VIctory Bogdy) yanındaki `winmm.dll` dosyasını silin. Tek başına bu, her şeyi devre dışı bırakır. Tamamen kaldırmak için
 `<game>\ScriptHookVI.dll` dosyasını ve `<game>\mods` klasörünü de silin.
 
 ## Başka modları kurmak: `mods\<ModName>\` kuralı
@@ -151,6 +163,38 @@ dayanıklılık ve nefes, sınırsız zırh ve sınırsız mermi eklendi, **Sila
 silahı* (nişan al, tıkla: nişan aldığın noktaya gidersin) ve *araç silahı* (en son çağırdığın aracı fırlatır)
 var, **Araç çağır** seni yeni araca oturtabilir ve **Oyuncu modeli** (deneysel) başka bir ped olarak oynamanı sağlar.
 
+0.10 ile ViceMenu'dan (ViceHook'un trainer'ı) alınanlar — tüm sayfalar beş dilde:
+
+- **Oyuncu:** polis ya da herkes seni görmezden gelir, ragdoll yok, görünmezlik, dondurma, hızlı koşu, süper
+  zıplama, suda yürüme, yukarı fırlatma, parayı göster ve para ekle, seçilen aranma seviyesini ayarla, model
+  adıyla herhangi bir ped olarak oyna.
+- **Silahlar:** patlayıcı mermi, tek atışta öldürme, şarjör değiştirmeden ateş, tüm silahları ver, türe göre
+  silahlar.
+- **Aracım:** tamir, hasar almama, sürekli tamirli tut, motor gücü, azami hız, zıplama, çevirme, lastikler,
+  kapılar, kilitler, farlar, motor, motosikletten düşmeme, görünmezlik, patlatma, en yakın araca bin; boya,
+  jantlar ve görünüm, performans parçaları ve bir aracı tüm parçalarıyla saklayan bir **garaj**.
+- **Spawn:** arama, favoriler (`Num /`) ve son kullanılanlarla yaklaşık 15.000 araç, ped ve nesne; bir nesne
+  düzenleyici (taşı, döndür, düzle, sil) ve dosyalara kaydedilen nesne setleri.
+- **Işınlanma:** işaret noktasına (yere inerek), kayıtlı yerlere, 149 görev başlangıcına, diğer karaktere ya
+  da ondan, 5 m aşağı.
+- **Dünya:** saat, saati dondur, bilgisayar saati, oyun hızı, yerçekimi, hava durumu, yağmur, rüzgâr, trafik
+  ve insan yoğunluğu, polis / tren / tekne yok, herkes kaçar, bölgeyi temizle.
+- **Hikâye:** açık görevi geç, kendiliğinden başlayan bir görevi beklet.
+- **Tuşlar:** her satıra bir kısayol tuşu atanabilir (satırda `Num +`), menü tuşu değiştirilebilir ve gamepad
+  menüyü `RB` + d-pad sağ ile açar. Tuşlar `mods\NativeTrainerVI\NativeTrainerVI.ini` içinde saklanır.
+- **Görseller:** `mods\NativeTrainerVI\previews\` içinde bir görsel paketi varsa (`vehicles\<model>`,
+  `props\<model>`, `weapons\<key>`; `.webp`, `.png` veya `.jpg` olarak, ViceMenu'nun paketinin düzeninde)
+  seçili araç, nesne ya da silah menünün yanında gösterilir. Trainer ile hiçbir görsel gelmez.
+
+### Lua modları
+
+Trainer, Lua 5.4 modlarını ViceMenu'nun yaptığı gibi çalıştırır: her biri `main.lua` içeren bir
+`mods\NativeTrainerVI\scripts\<name>\` klasörüdür. Trainer'ın **Lua modları** sayfasında listelenirler; bu sayfa
+onları oyunu yeniden başlatmadan yeniden de yükleyebilir. Bir mod sayfa, aç/kapa seçeneği, seçim ve kısayol tuşu
+ekleyebilir, 6.829 native'in herhangi birini adıyla çağırabilir, spawn yapabilir ve kendi klasöründe dosya okuyup
+yazabilir. Her mod kendi sandbox'ında çalışır; sonsuz döngü ya da hata yalnızca o modu kapatır. API'nin tamamı
+**[docs/LUA-API.md](LUA-API.md)** içindedir; `scripts\hello\` küçük bir örnektir.
+
 Yukarıdaki görseller oyun olmadan `tools\preview` ile üretilir (oyunun yerine geçen bir pencere ve sahte bir
 `ScriptHookVI.dll`); menü böylece her dilde denetlenip görüntülenebilir.
 
@@ -164,12 +208,17 @@ Native'leri henüz bilinmeyen bir öğe *eşlenmedi* olarak gösterilir ve hiçb
 | Anahtar (`[core]`) | Varsayılan | Anlamı |
 | --- | --- | --- |
 | `language` | `auto` | Trainer'ın ve `shviLanguage()` kullanan modların dili: `auto` (Windows görüntü dili), `en`, `tr`, `de`, `es`, `ru`. Bunların dışındaki her değerde İngilizceye dönülür. |
-| `trace` | `1` | `ScriptHookVI_trace.tsv` ve `ScriptHookVI_events.tsv` dosyalarını yazar (oyunun script'lerinin hangi native'leri hangi argümanlarla çağırdığı). |
+| `trace` | `0` | `ScriptHookVI_trace.tsv` ve `ScriptHookVI_events.tsv` dosyalarını yazar (oyunun script'lerinin hangi native'leri hangi argümanlarla çağırdığı). |
 | `trace_returns` | `1` | İzlenen her native'in ne döndürdüğünü de kaydeder. |
 | `trace_minutes` | `60` | Script tick kurulduktan sonra taramanın ne kadar süre devam edeceği. |
 | `tick_native` | `0` | Script tick için hook'lanacak native'in hash'i (hex); `0` = otomatik seç. |
 | `min_tick_ms` | `4` | İki script tick arasındaki en küçük aralık, ms cinsinden. |
 | `load_asi` | `1` | `0` = hiçbir mod yüklenmez. |
+
+| Anahtar (`[keys]`) | Varsayılan | Anlamı |
+| --- | --- | --- |
+| `console_key` | `F11` | Native konsolunu açar (çağırmak için bir native'in adını ve argümanlarını yazın). `none` = kapalı. |
+| `reload_key` | `none` | Buna izin veren modları yeniden yükler (`ShviHotReload` dışa aktaranlar). |
 
 `<game>\mods\ScriptHookVI\natives.ini`, ortak ad → hash tablosunu tutar (`[natives]`, hex olarak `NAME=HASH`).
 Bir modun istediği her adla otomatik olarak doldurulur (`0` = henüz bilinmiyor). Buraya kayıt ekleyebilir ya da
@@ -183,6 +232,8 @@ geçince temizlenir). İşe oradan başlayın.
 | Belirti | Neye bakmalı |
 | --- | --- |
 | Hiç log dosyası yok (darner) | `xinput1_4.dll` ve `ScriptHookVI.dll`, `darner.exe` ile aynı klasörde olmalı. |
+| Hiç log dosyası yok (VIctory Bogdy) | `winmm.dll`, launcher'ın güncel sürüm klasöründe `victory-amd.exe`'nin yanında olmalı; launcher güncellendikten sonra dosyayı yeni klasöre kopyalayın. |
+| VIctory: oyun menüden sonra takılmış gibi | İlk açılışta shader'lar derlenir ve bu dakikalarca sürebilir; sorun hook değildir. |
 | Hiç log dosyası yok (larp) | `winmm.dll`, `larp.exe`'nin yanında; `ScriptHookVI.dll` oyun klasöründe olmalı. larp yükleyiciyi gördüyse `logs\play.log` dosyası `mods  winmm.dll: ...` satırıyla başlar. |
 | `no game code after 10 minutes` | İşlem oyunu çalıştırmıyor (ya da bu sürümün okuyamadığı bir oyun sürümünü çalıştırıyor). |
 | Menüde *"Script tick henüz çalışmıyor"* yazıyor | Oyun dünyasına girene kadar bekleyin. Log'da `tick hook installed on native ...` görünmeli. Sürekli `no tick for 15 s` yazıyorsa, `tick_native` değerini `ScriptHookVI_trace.tsv` içinden her turda çağrılan bir native olarak ayarlayın. |
@@ -224,9 +275,10 @@ Depo yapısı:
 
 ```
 src/          core (ScriptHookVI.dll) and the two loaders (xinput1_4.dll for darner, winmm.dll for larp)
-sdk/main.h    the mod SDK header
-trainer/      NativeTrainerVI (lang.h holds all its texts)
-examples/     HelloVI, a minimal example mod
+sdk/          the mod SDK: main.h, natives.h (6,829 named natives), nativecaller.h
+trainer/      NativeTrainerVI (lang.h and extra.h hold its texts; lua/ is the Lua host)
+third_party/  ViceHook (MIT), MinHook (BSD-2), Lua 5.4.7 (MIT), see THIRD-PARTY-NOTICES.md
+examples/     HelloVI, a minimal example mod; lua/hello, an example Lua mod
 test/         stand-in game and offline scanner test
 tools/        packaging script
 docs/         translated READMEs, developer guide, release notes
@@ -234,15 +286,17 @@ docs/         translated READMEs, developer guide, release notes
 
 ## Nasıl çalışır
 
-1. `darner.exe` (bizim) `xinput1_4.dll`'imizi, `larp.exe` ise (bizim) `winmm.dll`'imizi yükler; ikisi de
-   `ScriptHookVI.dll`'i yükler.
-2. Çekirdek, oyunun kodu (`darner-image-*.dll` ya da `larp-image-*.dll`) belleğe eşlenene kadar bekler ve native handler'larını bulmak
+1. `darner.exe` (bizim) `xinput1_4.dll`'imizi, `larp.exe` / `victory-amd.exe` ise (bizim) `winmm.dll`'imizi
+   yükler; ikisi de `ScriptHookVI.dll`'i yükler.
+2. Çekirdek, oyunun kodu (`darner-image-*.dll` gibi bir `*-image-*.dll` modülü) belleğe eşlenene kadar bekler ve native handler'larını bulmak
    için onu tarar. Her handler kendi 64 bit hash'ini taşır, bu yüzden hash → handler tablosu doğrudan koddan
    okunur.
 3. Bir süre boyunca oyunun script'lerinin hangi native'leri çağırdığını kaydeder (handler girişlerine tek
    seferlik breakpoint'ler) — native'ler bu şekilde tespit edilir — ve her karede çağrılan birini seçer.
 4. O native'e küçük bir detour eklenir: **script tick**. Her tick'te kayıtlı mod script'leri, her biri kendi
-   fiber'ında olmak üzere, oyunun script iş parçacığında çalışır — ScriptHookV ile aynı model.
+   fiber'ında olmak üzere, oyunun script iş parçacığında çalışır — ScriptHookV ile aynı model. O native'e
+   başka bir hook (örneğin ViceHook) zaten detour eklediyse, ScriptHookVI onun önüne geçer ve çağrıyı ona
+   iletir. Modlar her oyun karesinde bir kez, karelerin çoğunda çağıran script iş parçacığında çalışır.
 5. Modlar `mods\<ModName>\` içinden yüklenir ve native'leri dışa aktarılan API üzerinden çağırır.
 
 ## Emeği geçenler ve sorumluluk reddi
@@ -250,6 +304,10 @@ docs/         translated READMEs, developer guide, release notes
 - Alexander Blade'in ScriptHookV'sinden ve
   [ScriptHookVDotNet](https://github.com/scripthookvdotnet/scripthookvdotnet)'ten esinlenilmiştir. İkisinden
   de hiçbir kod kullanılmamıştır.
+- ScriptHookVI 0.10'dan beri Ethan Aldrich'in [ViceHook](https://github.com/0x000NULL/vicehook)'undan (MIT)
+  kod, onun GTA VI native veritabanını (CC BY 4.0, ScriptHook VI NativeDB'den),
+  [MinHook](https://github.com/TsudaKageyu/minhook) (BSD-2) ve [Lua](https://www.lua.org) 5.4.7 (MIT) içerir.
+  Bkz. [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md).
 - [MIT Lisansı](../LICENSE) ile lisanslanmıştır.
 
 **ScriptHookVI, resmî olmayan, hayranlar tarafından yapılmış bir projedir.** Rockstar Games, Take-Two

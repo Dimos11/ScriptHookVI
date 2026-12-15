@@ -12,7 +12,9 @@ struct Ctx { uint64_t* args; uint64_t* ret; int32_t argc; int32_t pad; uint64_t 
 typedef void (*Handler)(Ctx*);
 static const int COUNT = 2000;
 static uint8_t* g_code;
-static uint64_t HashOf(int i) { return 0x9E3779B97F4A7C15ull * (uint64_t)(i + 1) | 0x8000000000000000ull; }
+static const uint64_t TICK = 0x6471F11FF69D8A77ull;          // PLAYER_PED_ID, the native the core prefers for its tick
+static uint64_t HashOf(int i) { return i == 5 ? TICK : i == 301 ? 0x030EFF3E882056A7ull /* GET_FRAME_COUNT */ : i == 302 ? 0x9410969FAAADA3CBull /* GET_ID_OF_THIS_THREAD */ : 0x9E3779B97F4A7C15ull * (uint64_t)(i + 1) | 0x8000000000000000ull; }
+static volatile LONG g_frameNo = 1, g_threadNo = 7;
 static Handler At(int i) { return (Handler)(g_code + 0x1000 + (size_t)i * 64); }
 
 static void Build()
@@ -24,11 +26,31 @@ static void Build()
         const uint8_t pro[] = { 0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x1A };
         memcpy(p, pro, 15);
         uint8_t body[] = { 0x48, 0x8B, 0x06, 0x48, 0x8B, 0x00, 0x48, 0x05, 0, 0, 0, 0, 0x48, 0x8B, 0x4E, 0x08, 0x48, 0x89, 0x01, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3 };
-        memcpy(body + 8, &add, 4); memcpy(p + 15, body, 26);
+        memcpy(body + 8, &add, 4);
+        if (i == 301 || i == 302) {                                       // answers from a variable instead of from its argument
+            uint8_t own[] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0x8B, 0x00, 0x48, 0x8B, 0x4E, 0x08, 0x48, 0x89, 0x01, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3 };
+            uint64_t from = (uint64_t)(i == 301 ? &g_frameNo : &g_threadNo); memcpy(own + 2, &from, 8); memcpy(body, own, 26);
+        }
+        memcpy(p + 15, body, 26);
         uint8_t stub[] = { 0x48, 0x8B, 0x06, 0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x89, 0x08, 0xEB, 0xD4 };
         memcpy(stub + 5, &h, 8); memcpy(p + 41, stub, 18);
     }
     DWORD old; VirtualProtect(g_code, 0x2100000, PAGE_EXECUTE_READ, &old);
+}
+
+// "hooked" mode: another script hook has put its own detour on the tick native before the core arrives.
+static volatile LONG g_foreign;
+static void ForeignHook()
+{
+    uint8_t* at = (uint8_t*)At(5); uint8_t* t = g_code + 0x2000000;
+    DWORD old; VirtualProtect(g_code, 0x2100000, PAGE_EXECUTE_READWRITE, &old);
+    uint8_t* p = t; uint64_t counter = (uint64_t)&g_foreign;
+    *p++ = 0x48; *p++ = 0xB8; memcpy(p, &counter, 8); p += 8;             // mov rax, &g_foreign
+    *p++ = 0xF0; *p++ = 0xFF; *p++ = 0x00;                                // lock inc dword ptr [rax]
+    memcpy(p, at, 6); p += 6;                                             // displaced prologue
+    *p++ = 0xE9; *(int32_t*)p = (int32_t)(at + 6 - (p + 4));
+    at[0] = 0xE9; *(int32_t*)(at + 1) = (int32_t)(t - (at + 5));
+    VirtualProtect(g_code, 0x2100000, PAGE_EXECUTE_READ, &old);
 }
 
 static volatile LONG g_stop, g_frames, g_errors, g_scriptLoops;
@@ -41,7 +63,7 @@ static DWORD WINAPI ScriptThread(void*)
             At(i)(&c);
             if (ret[0] != args[0] + i) InterlockedIncrement(&g_errors);
         }
-        InterlockedIncrement(&g_frames);
+        InterlockedIncrement(&g_frames); InterlockedIncrement(&g_frameNo);
         Sleep(10);
     }
     return 0;
@@ -62,11 +84,34 @@ static void ModScript()
     }
 }
 
+// The modules taken over from ViceHook, as far as they work without the game.
+static volatile LONG g_watched, g_watchedWrong;
+static void Watcher(uint64_t, const uint64_t* args, int argc, const uint64_t* ret) { InterlockedIncrement(&g_watched); if (argc != 1 || ret[0] != args[0] + 20) InterlockedIncrement(&g_watchedWrong); }
+
+// A crash in a mod or the hook is reported with its module and offset, so a failing run says where.
+static LONG CALLBACK ReportCrash(EXCEPTION_POINTERS* e)
+{
+    DWORD c = e->ExceptionRecord->ExceptionCode;
+    if (c != EXCEPTION_ACCESS_VIOLATION && c != EXCEPTION_STACK_OVERFLOW && c != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
+    void* f[24]; int k = RtlCaptureStackBackTrace(0, 24, f, nullptr);
+    printf("FAKE GAME: exception %08lX in thread %lu\n", c, GetCurrentThreadId());
+    for (int i = -1; i < k; ++i) {
+        void* a = i < 0 ? e->ExceptionRecord->ExceptionAddress : f[i]; HMODULE m = nullptr; char n[MAX_PATH] = "?";
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m);
+        if (m) GetModuleFileNameA(m, n, MAX_PATH);
+        const char* b = strrchr(n, '\\'); printf("  %s+0x%llX\n", b ? b + 1 : n, (unsigned long long)((char*)a - (char*)m));
+    }
+    fflush(stdout); return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);                       // output must survive TerminateProcess
     Build();
+    bool hooked = argc > 3 && !strcmp(argv[3], "hooked");
+    if (hooked) ForeignHook();
     CreateThread(0, 0, ScriptThread, 0, 0, 0);
+    if (getenv("SHVI_TEST_CRASH")) AddVectoredExceptionHandler(0, ReportCrash);
     HMODULE h = LoadLibraryA(argc > 1 ? argv[1] : "ScriptHookVI.dll");
     if (!h) { printf("cannot load ScriptHookVI.dll (%lu)\n", GetLastError()); return 2; }
     nativeInit = (void (*)(UINT64))GetProcAddress(h, "nativeInit"); nativePush64 = (void (*)(UINT64))GetProcAddress(h, "nativePush64");
@@ -74,6 +119,13 @@ int main(int argc, char** argv)
     auto scriptRegister = (void (*)(HMODULE, void (*)()))GetProcAddress(h, "scriptRegister");
     auto shviGetStatus = (void (*)(ShviStatus*))GetProcAddress(h, "shviGetStatus");
     scriptRegister(GetModuleHandleA(0), ModScript);
+    static auto nativeWatch = (BOOL (*)(uint64_t, void (*)(uint64_t, const uint64_t*, int, const uint64_t*)))GetProcAddress(h, "nativeWatch");
+    static auto drawText = (void (*)(const char*, float, float, float, uint32_t, int))GetProcAddress(h, "drawText");
+    static volatile LONG watchOn = -1;
+    scriptRegister(GetModuleHandleA(0), [] {
+        watchOn = nativeWatch ? nativeWatch(HashOf(20), Watcher) : 0;      // while the survey's breakpoints are still armed
+        for (;;) { if (drawText) drawText("self-test", 0.5f, 0.5f, 0.02f, 0xFFFFFFFF, 1); scriptWait(0); }
+    });
     int secs = argc > 2 ? atoi(argv[2]) : 30;
     for (int s = 0; s < secs; ++s) {
         Sleep(1000);
@@ -88,6 +140,13 @@ int main(int argc, char** argv)
     printf("language=%s\n", lang ? lang : "(missing)");
     bool langOk = lang && (!strcmp(lang, "en") || !strcmp(lang, "tr") || !strcmp(lang, "de") || !strcmp(lang, "es") || !strcmp(lang, "ru"));
     bool ok = langOk && st.natives == COUNT && st.nativesSeen >= 299 && st.ticks > 100 && g_scriptLoops > 100 && g_errors == 0;
+    LONG f0 = g_foreign; Sleep(500);
+    if (hooked) printf("other hook: %ld calls, still called: %s\n", g_foreign, g_foreign > f0 ? "yes" : "no");
+    auto byName = (UINT64 (*)(const char*))GetProcAddress(h, "shviNativeByName");
+    LONG w0 = g_watched; Sleep(500);
+    printf("nativeWatch: on=%ld calls=%ld wrong=%ld still called: %s\n", watchOn, g_watched, g_watchedWrong, g_watched > w0 ? "yes" : "no");
+    ok = ok && watchOn == 1 && g_watched > w0 && g_watchedWrong == 0 && byName && byName("GET_FRAME_COUNT") == 0x030EFF3E882056A7ull;
+    ok = ok && st.tickNative == TICK && (!hooked || g_foreign > f0);
     printf(ok ? "RESULT: PASS\n" : "RESULT: FAIL\n");
     g_stop = 1; Sleep(100);
     TerminateProcess(GetCurrentProcess(), ok ? 0 : 1);

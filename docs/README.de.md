@@ -9,12 +9,18 @@
 *Dies ist eine Übersetzung der englischen README. Bei Abweichungen gilt die englische Fassung.*
 
 ScriptHookVI ist ein Script-Hook für **GTA VI** (Xbox-Title-Build **930.048.020**), der unter Windows mit der
-**darner**- oder **larp**-Runtime läuft (beide getestet und unterstützt). Er funktioniert wie ScriptHookV bei GTA V: Er findet die Script-Natives des Spiels zur
+**darner**-, **larp**- oder **VIctory Bogdy**-Runtime läuft. Er funktioniert wie ScriptHookV bei GTA V: Er findet die Script-Natives des Spiels zur
 Laufzeit, führt deine Mods auf dem spieleigenen Script-Thread aus und stellt ihnen eine C++-API im Stil von
 ScriptHookV bereit (`scriptRegister`, `WAIT`, `nativeInit` / `nativePush64` / `nativeCall`, `invoke<>` ...).
 
 Mit dabei ist eine erste Mod, **NativeTrainerVI**, ein Trainer-Menü im Spiel (F4), verfügbar auf Englisch,
-Türkisch, Deutsch, Spanisch und Russisch.
+Türkisch, Deutsch, Spanisch und Russisch, die auch **Lua-Mods** ausführt.
+
+Seit 0.10 bringt der Hook die Funktionen von [ViceHook](https://github.com/0x000NULL/vicehook) (MIT) mit:
+Zeichnen auf dem Bildschirm, eine Native-Konsole (F11), Spawnen, Fahrzeugteile, Kartenmarkierungen, den
+Story-Ablauf, Gamepad-Eingaben und die Namen aller 6.829 Natives in `sdk/natives.h`. Mods, die für das SDK von
+ViceHook geschrieben wurden, lassen sich unverändert gegen ScriptHookVI bauen, und ScriptHookVI läuft neben
+ViceHook, wenn beide installiert sind.
 
 > 👩‍💻 **Du schreibst eine Mod?** Lies den **[Leitfaden für Mod-Entwickler (docs/DEVELOPING.md)](DEVELOPING.md)**.
 
@@ -66,9 +72,10 @@ Wichtig zu wissen:
 | --- | --- | --- |
 | **darner** | ✅ getestet, funktioniert | `xinput1_4.dll` im Spielordner |
 | **[larp](https://github.com/larpcity/larp)** (getestet mit v1.2.3) | ✅ getestet, funktioniert | `winmm.dll` neben `larp.exe` |
+| **VIctory Bogdy** (getestet mit Launcher v2.4.0) | ✅ der Hook lädt und Mods laufen (auch neben dem mitgelieferten ViceHook) | `winmm.dll` neben `victory-amd.exe` |
 
-Der Script-Hook selbst (`ScriptHookVI.dll`), die Mods und die Einstellungen sind für beide gleich; nur der
-kleine Loader unterscheidet sich. Beide Loader können gleichzeitig installiert sein.
+Der Script-Hook selbst (`ScriptHookVI.dll`), die Mods und die Einstellungen sind für alle gleich; nur der
+kleine Loader unterscheidet sich. Alle Loader können gleichzeitig installiert sein.
 
 ## Installation
 
@@ -81,23 +88,31 @@ kleine Loader unterscheidet sich. Beide Loader können gleichzeitig installiert 
    <game>\ScriptHookVI.dll                           the script hook
    <game>\mods\ScriptHookVI\ScriptHookVI.ini         settings
    <game>\mods\NativeTrainerVI\NativeTrainerVI.asi   the trainer mod
-   <game>\larp\winmm.dll                             loader for larp (see step 3)
+   <game>\mods\NativeTrainerVI\scripts\hello\       an example Lua mod
+   <game>\winmm\winmm.dll                            loader for larp and VIctory Bogdy (see step 3)
+   <game>\licenses\                                  licences of the code ScriptHookVI includes
    ```
 
-3. **Nur larp:** Verschiebe `<game>\larp\winmm.dll` neben `larp.exe` (in den `bin`-Ordner von larp). Mit
-   darner kannst du diesen Schritt überspringen.
+3. **larp:** Verschiebe `<game>\winmm\winmm.dll` neben `larp.exe` (in den `bin`-Ordner von larp).
+   **VIctory Bogdy:** Kopiere `<game>\winmm\winmm.dll` neben `victory-amd.exe`, das in
+   `%LOCALAPPDATA%\VIctoryBogdy\launcher\versions\<version>\` liegt (zum Beispiel `v2.4.0`). Jedes
+   Launcher-Update bringt einen neuen Versionsordner mit: Kopiere `winmm.dll` erneut hinein. `ScriptHookVI.dll`
+   und der Ordner `mods` bleiben im Spielordner (dem Ordner, aus dem VIctory das Spiel startet); der Loader
+   findet ihn über die Kommandozeile von VIctory.
+   Mit darner kannst du diesen Schritt überspringen.
 4. Starte das Spiel wie gewohnt. Nach ein paar Sekunden erscheint oben links die Zeile
    *„ScriptHookVI geladen · Trainer-Menü: F4“*. Der Trainer funktioniert, sobald du in der Spielwelt bist.
 
 `xinput1_4.dll` ist ein kleiner Platzhalter, den `darner.exe` beim Start ohnehin lädt; er leitet jeden
 XInput-Aufruf an die Windows-eigene `xinput1_4.dll` weiter und lädt `ScriptHookVI.dll`. `winmm.dll` erledigt
-dasselbe für larp, das eine neben `larp.exe` liegende `winmm.dll` als Mod lädt: Sie leitet jeden Aufruf an die
+dasselbe für larp und VIctory Bogdy, die eine neben ihrer `.exe` liegende `winmm.dll` laden: Sie leitet jeden Aufruf an die
 Windows-eigene `winmm.dll` weiter und lädt `ScriptHookVI.dll` aus dem Spielordner. Keine Spieldatei wird
 ersetzt oder verändert.
 
 ## Deinstallation
 
-Lösche `<game>\xinput1_4.dll` (darner) bzw. die `winmm.dll` neben `larp.exe` (larp). Das allein schaltet alles ab. Um alles vollständig zu entfernen, lösche außerdem
+Lösche `<game>\xinput1_4.dll` (darner) bzw. die `winmm.dll` neben `larp.exe` (larp) oder `victory-amd.exe`
+(VIctory Bogdy). Das allein schaltet alles ab. Um alles vollständig zu entfernen, lösche außerdem
 `<game>\ScriptHookVI.dll` und den Ordner `<game>\mods`.
 
 ## Weitere Mods installieren: die Regel `mods\<ModName>\`
@@ -152,6 +167,42 @@ Ausdauer und Atem, unendlicher Panzerung und unendlicher Munition, **Waffe geben
 zuletzt gerufene Fahrzeug), **Fahrzeug rufen** kann dich in das neue Fahrzeug setzen, und **Spielermodell**
 (experimentell) lässt dich als anderer Ped spielen.
 
+Neu in 0.10, übernommen aus ViceMenu (dem Trainer von ViceHook) – alle Seiten in den fünf Sprachen:
+
+- **Spieler:** Polizei oder alle ignorieren dich, kein Ragdoll, unsichtbar, einfrieren, schnell rennen,
+  Supersprung, auf Wasser laufen, nach oben schleudern, Geld anzeigen und hinzufügen, gewählten
+  Fahndungslevel setzen, als beliebiger Ped über seinen Modellnamen spielen.
+- **Waffen:** explosive Kugeln, Ein-Schuss-Kill, nie nachladen, alle Waffen geben, Waffen nach Art.
+- **Mein Fahrzeug:** reparieren, kein Schaden, repariert halten, Motorleistung, Höchstgeschwindigkeit,
+  springen, umdrehen, Reifen, Türen, Schlösser, Lichter, Motor, auf dem Motorrad bleiben, unsichtbar,
+  sprengen, ins nächste einsteigen; Lackierung, Räder und Aussehen, Leistungsteile und eine **Garage**, die
+  ein Fahrzeug mit allen Teilen aufbewahrt.
+- **Spawnen:** rund 15.000 Fahrzeuge, Peds und Objekte, mit Suche, Favoriten (`Num /`) und zuletzt
+  benutzten; ein Objekt-Editor (verschieben, drehen, ausrichten, löschen) und in Dateien gespeicherte
+  Objekt-Sets.
+- **Teleport:** zum Wegpunkt (mit Landung auf dem Boden), gespeicherte Orte, 149 Missionsstarts, zur oder
+  von der anderen Figur, 5 m nach unten.
+- **Welt:** Uhrzeit, Zeit einfrieren, PC-Zeit, Spielgeschwindigkeit, Schwerkraft, Wetter, Regen, Wind,
+  Verkehrs- und Fußgängerdichte, keine Polizei / Züge / Boote, alle fliehen, Gegend räumen.
+- **Story:** die offene Mission bestehen, eine Mission zurückhalten, die von selbst startet.
+- **Tasten:** Jede Zeile kann einen Hotkey bekommen (`Num +` auf der Zeile), die Menütaste lässt sich
+  ändern, und das Gamepad öffnet das Menü mit `RB` + Steuerkreuz rechts. Die Tasten werden in
+  `mods\NativeTrainerVI\NativeTrainerVI.ini` gespeichert.
+- **Bilder:** Mit einem Bilderpaket in `mods\NativeTrainerVI\previews\` (`vehicles\<model>`,
+  `props\<model>`, `weapons\<key>` als `.webp`, `.png` oder `.jpg`, im Aufbau des Pakets von ViceMenu)
+  wird das markierte Fahrzeug, Objekt oder die Waffe neben dem Menü gezeigt. Mit dem Trainer werden keine
+  Bilder ausgeliefert.
+
+### Lua-Mods
+
+Der Trainer führt Lua-5.4-Mods so aus wie ViceMenu: Jede ist ein Ordner
+`mods\NativeTrainerVI\scripts\<name>\` mit einer `main.lua`. Sie werden auf der Trainer-Seite **Lua-Mods**
+aufgelistet, die sie auch neu laden kann, ohne das Spiel neu zu starten. Eine Mod kann Seiten, Schalter,
+Auswahlen und Hotkeys hinzufügen, jede der 6.829 Natives über ihren Namen aufrufen, spawnen sowie Dateien in
+ihrem eigenen Ordner lesen und schreiben. Jede Mod läuft in ihrer eigenen Sandbox; eine Endlosschleife oder ein
+Fehler schaltet nur diese Mod ab. Die vollständige API steht in **[docs/LUA-API.md](LUA-API.md)**, und
+`scripts\hello\` ist ein kleines Beispiel.
+
 Die Bilder oben entstehen ohne das Spiel mit `tools\preview` (ein Ersatzfenster und eine Ersatz-`ScriptHookVI.dll`).
 
 Ein Eintrag, dessen Natives noch nicht bekannt sind, wird als *nicht zugeordnet* angezeigt und tut nichts. Das
@@ -166,12 +217,17 @@ Spielstart gelesen):
 | Schlüssel (`[core]`) | Standard | Bedeutung |
 | --- | --- | --- |
 | `language` | `auto` | Sprache des Trainers und von Mods, die `shviLanguage()` nutzen: `auto` (Anzeigesprache von Windows), `en`, `tr`, `de`, `es`, `ru`. Alles andere fällt auf Englisch zurück. |
-| `trace` | `1` | `ScriptHookVI_trace.tsv` und `ScriptHookVI_events.tsv` schreiben (welche Natives die Scripts des Spiels aufrufen, mit Argumenten). |
+| `trace` | `0` | `ScriptHookVI_trace.tsv` und `ScriptHookVI_events.tsv` schreiben (welche Natives die Scripts des Spiels aufrufen, mit Argumenten). |
 | `trace_returns` | `1` | Zusätzlich aufzeichnen, was jede getracte Native zurückgegeben hat. |
 | `trace_minutes` | `60` | Wie lange die Erfassung weiterläuft, nachdem der Script-Tick installiert ist. |
 | `tick_native` | `0` | Hash (hex) der Native, die für den Script-Tick gehookt wird; `0` = automatisch wählen. |
 | `min_tick_ms` | `4` | Kleinster Abstand zwischen zwei Script-Ticks, in ms. |
 | `load_asi` | `1` | `0` = überhaupt keine Mods laden. |
+
+| Schlüssel (`[keys]`) | Standard | Bedeutung |
+| --- | --- | --- |
+| `console_key` | `F11` | Öffnet die Native-Konsole (Namen einer Native und ihre Argumente eintippen, um sie aufzurufen). `none` = aus. |
+| `reload_key` | `none` | Lädt die Mods neu, die es erlauben (sie exportieren `ShviHotReload`). |
 
 `<game>\mods\ScriptHookVI\natives.ini` enthält die gemeinsame Tabelle Name → Hash (`[natives]`, `NAME=HASH` in hex).
 Sie wird automatisch mit jedem Namen gefüllt, den eine Mod anfragt (`0` = noch nicht bekannt). Du kannst dort
@@ -185,6 +241,8 @@ sie größer als 1 MB wird). Fang dort an.
 | Symptom | Was du prüfen solltest |
 | --- | --- |
 | Überhaupt keine Log-Datei (darner) | `xinput1_4.dll` und `ScriptHookVI.dll` müssen im selben Ordner wie `darner.exe` liegen. |
+| Überhaupt keine Log-Datei (VIctory Bogdy) | `winmm.dll` muss neben `victory-amd.exe` im aktuellen Versionsordner des Launchers liegen; nach einem Launcher-Update kopiere sie in den neuen Ordner. |
+| VIctory: Das Spiel scheint nach dem Menü festzuhängen | Beim ersten Start werden Shader kompiliert, das kann viele Minuten dauern; das liegt nicht am Hook. |
 | Überhaupt keine Log-Datei (larp) | `winmm.dll` muss neben `larp.exe` liegen, `ScriptHookVI.dll` im Spielordner. `logs\play.log` von larp beginnt mit einer Zeile `mods  winmm.dll: ...`, wenn der Loader erkannt wurde. |
 | `no game code after 10 minutes` | Der Prozess führt nicht das Spiel aus (oder einen Build, den diese Version nicht lesen kann). |
 | Das Menü sagt *„Der Script-Tick läuft noch nicht“* | Warte, bis du in der Spielwelt bist. Im Log sollte `tick hook installed on native ...` stehen. Wenn dort weiterhin `no tick for 15 s` steht, setze `tick_native` auf eine Native aus `ScriptHookVI_trace.tsv`, die in jeder Runde aufgerufen wird. |
@@ -226,9 +284,10 @@ Aufbau des Repositorys:
 
 ```
 src/          core (ScriptHookVI.dll) and the two loaders (xinput1_4.dll for darner, winmm.dll for larp)
-sdk/main.h    the mod SDK header
-trainer/      NativeTrainerVI (lang.h holds all its texts)
-examples/     HelloVI, a minimal example mod
+sdk/          the mod SDK: main.h, natives.h (6,829 named natives), nativecaller.h
+trainer/      NativeTrainerVI (lang.h and extra.h hold its texts; lua/ is the Lua host)
+third_party/  ViceHook (MIT), MinHook (BSD-2), Lua 5.4.7 (MIT), see THIRD-PARTY-NOTICES.md
+examples/     HelloVI, a minimal example mod; lua/hello, an example Lua mod
 test/         stand-in game and offline scanner test
 tools/        packaging script
 docs/         translated READMEs, developer guide, release notes
@@ -236,9 +295,9 @@ docs/         translated READMEs, developer guide, release notes
 
 ## So funktioniert es
 
-1. `darner.exe` lädt `xinput1_4.dll` (unsere) bzw. `larp.exe` lädt `winmm.dll` (unsere); beide laden
-   `ScriptHookVI.dll`.
-2. Der Kern wartet, bis der Code des Titels (`darner-image-*.dll` oder `larp-image-*.dll`) gemappt ist, und durchsucht ihn nach
+1. `darner.exe` lädt `xinput1_4.dll` (unsere) bzw. `larp.exe` / `victory-amd.exe` lädt `winmm.dll` (unsere);
+   beide laden `ScriptHookVI.dll`.
+2. Der Kern wartet, bis der Code des Titels (ein `*-image-*.dll`-Modul, etwa `darner-image-*.dll`) gemappt ist, und durchsucht ihn nach
    Native-Handlern. Jeder Handler trägt seinen eigenen 64-Bit-Hash, daher wird die Tabelle Hash → Handler direkt
    aus dem Code gelesen.
 3. Eine Zeit lang zeichnet er auf, welche Natives die Scripts des Spiels aufrufen (einmalige Breakpoints an den
@@ -246,7 +305,9 @@ docs/         translated READMEs, developer guide, release notes
    aufgerufen wird.
 4. Diese Native bekommt einen kleinen Detour: den **Script-Tick**. Bei jedem Tick laufen die registrierten
    Mod-Scripts, jedes in seiner eigenen Fiber, auf dem Script-Thread des Spiels – dasselbe Modell wie bei
-   ScriptHookV.
+   ScriptHookV. Hat ein anderer Hook (etwa ViceHook) diese Native bereits umgeleitet, setzt sich ScriptHookVI
+   davor und ruft ihn anschließend weiter auf. Mods laufen einmal pro Frame, auf dem Script-Thread, der in den
+   meisten Frames hereinruft.
 5. Mods werden aus `mods\<ModName>\` geladen und rufen Natives über die exportierte API auf.
 
 ## Credits und Haftungsausschluss
@@ -254,6 +315,10 @@ docs/         translated READMEs, developer guide, release notes
 - Inspiriert von Alexander Blades ScriptHookV und von
   [ScriptHookVDotNet](https://github.com/scripthookvdotnet/scripthookvdotnet). Von keinem der beiden wird Code
   verwendet.
+- Seit 0.10 enthält ScriptHookVI Code aus [ViceHook](https://github.com/0x000NULL/vicehook) von Ethan Aldrich
+  (MIT), dessen GTA-VI-Native-Datenbank (CC BY 4.0, aus der ScriptHook VI NativeDB),
+  [MinHook](https://github.com/TsudaKageyu/minhook) (BSD-2) und [Lua](https://www.lua.org) 5.4.7 (MIT). Siehe
+  [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md).
 - Lizenziert unter der [MIT-Lizenz](../LICENSE).
 
 **ScriptHookVI ist ein inoffizielles Fanprojekt.** Es steht in keiner Verbindung zu Rockstar Games, Take-Two

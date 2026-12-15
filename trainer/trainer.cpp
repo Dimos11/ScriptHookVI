@@ -4,7 +4,8 @@
 // Menu actions are queued and carried out by the script (ScriptMain), which runs on the game's script
 // thread. Native hashes come from the shared table mods\\ScriptHookVI\\natives.ini (NAME=HASH): an entry whose natives are not
 // listed there yet is shown as "not mapped" and does nothing.
-// All user-visible text lives in lang.h (5 languages).
+// User-visible text lives in lang.h, or beside its item in extra.h (5 languages). extra.h holds the features
+// taken over from ViceMenu.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -14,6 +15,9 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <functional>
+#include <map>
+#include <xinput.h>
 #include "main.h"
 #include "lang.h"
 #include "vehicles.h"
@@ -48,8 +52,16 @@ static int LoadNatives()
 enum { ACT_NONE, ACT_HEALTH_INFO, ACT_HEAL, ACT_SHOW_POS, ACT_SAVE_POS, ACT_LOAD_POS, ACT_FORWARD, ACT_UP, ACT_SHOW_TIME, ACT_RELOAD_NATIVES, ACT_WANTED_INFO, ACT_WANTED_CLEAR, ACT_WANTED_UP, ACT_WANTED_5, ACT_MARK1, ACT_MARK2, ACT_MARK3, ACT_MARK4, ACT_MARK5, ACT_MARK6, ACT_MARK7, ACT_MARK8, ACT_MARK9, ACT_MARK10, ACT_SPAWN, ACT_TP_POINT, ACT_TP_PLACE, ACT_SET_TIME, ACT_GIVE_WEAPON, ACT_PED };
 // label: a string id from lang.h, or (vehicle list) text built at run time; arg: extra value for the action;
 // num: a number the user changes with left / right (lo..hi in steps of step)
-struct Item { int label; int action; bool* toggle; const char* needs[4]; int arg; const wchar_t* text; float* num; float lo, hi, step; };
-struct Page { int title; std::vector<Item> items; };
+// The rest is for items made in extra.h: own text, what to do on the script thread, a list to choose from with
+// left / right, a page to open (link), or a plain line (info).
+struct Item {
+    int label; int action; bool* toggle; const char* needs[4]; int arg; const wchar_t* text; float* num; float lo, hi, step;
+    int link = -1; std::wstring own, id; std::function<void()> run; std::function<void(bool)> onToggle;
+    int* choice = nullptr; std::vector<std::wstring> options; std::function<void(int)> onChoice, nudge; bool info = false; int capture = 0; UINT64 favKey = 0;
+    int prevKind = 0; UINT64 prevKey = 0; const char* prevName = nullptr;   // a picture beside the menu: 1 vehicle, 2 object, 3 weapon
+};
+// parent: the page 'back' leads to, -1 = the main list; build: fills the page when it is opened or its data changed.
+struct Page { int title; std::vector<Item> items; int parent = -1; std::wstring name; std::function<void(Page&)> build; int sel = 0; };
 
 static bool t_god, t_neverWanted, t_keepHealth, t_fly, t_tpGun, t_vehGun, t_sitInSpawned = true, t_stamina, t_ammo, t_armor, t_focus;
 static float g_flySpeed = 25.0f;                           // metres per second
@@ -106,6 +118,10 @@ static std::vector<Page> g_pages = {
 };
 static const int VISIBLE_ROWS = 16;
 static volatile LONG g_open, g_page = -1, g_sel, g_pending, g_pendingArg;      // g_page -1 = page list
+static const wchar_t* PageName(const Page& p) { return p.title >= 0 ? T(p.title) : p.name.c_str(); }
+static int g_modelHead = 1;                                // rows of the model page that are not read from the game
+static std::wstring g_modelName;                           // the model being switched to, when it was picked by name
+static std::vector<int> g_top;                             // the pages of the main list, in order
 static Page& VehiclePage() { for (auto& p : g_pages) if (p.title == S_PAGE_VEHICLE) return p; return g_pages[0]; }
 
 // "ganado_base_spec" -> "Ganado", "lowline_police_spec" -> "Lowline (police)" (suffix in the user's language)
@@ -258,7 +274,7 @@ static void PublishPedDefs()                                               // me
         int group = p.title == S_PAGE_MODEL ? 0 : p.title == S_PAGE_MODEL_PEOPLE ? 1 : p.title == S_PAGE_MODEL_ANIMALS ? 2 : -1;
         if (group < 0) continue;
         std::vector<Item> items;
-        if (group == 0) items.push_back(p.items[0]);
+        if (group == 0) items.assign(p.items.begin(), p.items.begin() + std::min<size_t>(g_modelHead, p.items.size()));
         for (int i = 0; i < (int)g_pedDefs.size(); ++i) if (g_pedDefs[i].group == group)
             items.push_back({ p.title, ACT_PED, nullptr, { "PLAYER_PED_ID", "GET_ENTITY_COORDS", "GET_ENTITY_HEADING" }, i, g_pedDefs[i].label.c_str() });
         if (items.empty()) continue;
@@ -277,7 +293,7 @@ static void BuildPlacesPage()
         for (int i = 0; i < POINT_COUNT + PLACE_COUNT; ++i)
             p.items.push_back({ S_PAGE_PLACES, i < POINT_COUNT ? ACT_TP_POINT : ACT_TP_PLACE, nullptr, { "PLAYER_PED_ID", "SET_ENTITY_COORDS" }, i, g_placeLabels[i].c_str() });
 }
-static const wchar_t* Label(const Item& it) { return it.text ? it.text : T(it.label); }
+static const wchar_t* Label(const Item& it) { return !it.own.empty() ? it.own.c_str() : it.text ? it.text : T(it.label); }
 static wchar_t g_toast[160]; static DWORD g_toastUntil;
 static void Toast(const wchar_t* t, DWORD ms = 4000) { wcsncpy(g_toast, t, 159); g_toastUntil = GetTickCount() + ms; }
 
@@ -597,11 +613,11 @@ static void ModelTick(Entity ped)
         Entity made = g_pedMade.ref, old = g_tempPed;
         if (!g_swapped) { g_ownPed = ped; UINT32 c = CharacterOf(ped); if (c) g_ownChar = c; }
         bool ok = SwitchTo(made);
-        char line[160]; sprintf(line, "player model: switch to %08X -> %d", g_pedDefs[g_pedIndex].hash, ok); shviLog(line);
+        char line[160]; sprintf(line, "player model: switch to %08X -> %d", g_modelName.empty() ? g_pedDefs[g_pedIndex].hash : 0, ok); shviLog(line);
         if (ok) {
             g_swapped = true; g_tempPed = made; g_swappedAt = GetTickCount();
             DeletePed(&old);                                // the model played before this one
-            swprintf(b, 200, T(S_T_MODEL_ON), g_pedDefs[g_pedIndex].label.c_str()); Toast(b, 12000);
+            swprintf(b, 200, T(S_T_MODEL_ON), g_modelName.empty() ? g_pedDefs[g_pedIndex].label.c_str() : g_modelName.c_str()); Toast(b, 12000);
         } else { DeletePed(&made); Toast(T(S_T_MODEL_FAIL), 6000); }
     }
     if (g_swapped) {
@@ -715,7 +731,7 @@ static void DoAction(int a, int arg = 0)
         if (!shviNativeExists(kChangePlayerPed)) { Toast(T(S_T_NOT_MAPPED)); break; }
         Vector3 v = Coords(ped);
         float h = invoke<float>(N("GET_ENTITY_HEADING"), ped) * 3.14159265f / 180.0f;
-        g_pedIndex = arg;
+        g_pedIndex = arg; g_modelName.clear();
         int req = RequestPed(g_pedDefs[arg].hash, v.x - sinf(h) * 1.5f, v.y + cosf(h) * 1.5f, v.z, h);
         char line[200]; sprintf(line, "player model: request %08X -> %d", g_pedDefs[arg].hash, req); shviLog(line);
         if (req == -100) Toast(T(S_T_UNKNOWN_BUILD));
@@ -735,7 +751,7 @@ static void DoAction(int a, int arg = 0)
 
 // ------------------------------------------------------------------------------------------ fly mode and guns
 static volatile LONG g_focus;                              // the game window has the keyboard (set by the overlay thread)
-static bool Key(int vk) { return g_focus && (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static bool Key(int vk) { return g_focus && shviKeyDown(vk) != 0; }
 static const UINT64 kVehiclePedIsIn = 0x1BAF6545A8D34CFDull;   // (ped) -> vehicle, zero when on foot
 static const UINT64 kWarpIntoSeat   = 0xEE3A097B6582F6EBull;   // (ped, vehicle, int seat): -1 = driver
 static const UINT64 kSetHeading     = 0xBA3B9AE430D463F9ull;   // (Entity, float radians)
@@ -950,6 +966,9 @@ static void CheatsTick(Entity ped)
     }
 }
 
+#include "luabridge.h"
+#include "extra.h"
+
 static void ScriptMain()
 {
     LoadNatives();
@@ -962,6 +981,7 @@ static void ScriptMain()
         int a = InterlockedExchange(&g_pending, 0);
         if (!g_pedDefsState && N("PLAYER_PED_ID") && Player().valid()) ReadPedDefs();
         if (a) DoAction(a, g_pendingArg);
+        PadTick(); BlockKeys(); ExtrasTick();
         if ((t_fly || g_flying || t_tpGun || t_vehGun || g_pedMade.state || g_swapped || g_probe || ArrivalsWaiting()) && N("PLAYER_PED_ID") && N("GET_ENTITY_COORDS") && N("SET_ENTITY_COORDS")) {
             Entity ped = Player();
             if (ped.valid()) { FlyTick(ped, dt); GunTick(ped); ArrivalsTick(ped); if (g_pedMade.state || g_swapped) ModelTick(ped); }
@@ -1117,9 +1137,9 @@ static int Render()
 
         // title bar: page name and position in the list
         const int ht = P(36);
-        int count = g_page < 0 ? (int)g_pages.size() : (int)g_pages[g_page].items.size(), sel = g_sel;
+        int count = g_page < 0 ? (int)g_top.size() : (int)g_pages[g_page].items.size(), sel = g_sel;
         Fill(0, y, w, y + ht, RGB(0, 0, 0)); g_bands.push_back({ y, y + ht, 245 });
-        std::wstring title = g_page < 0 ? T(S_MAIN_MENU) : T(g_pages[g_page].title);
+        std::wstring title = g_page < 0 ? T(S_MAIN_MENU) : PageName(g_pages[g_page]);
         CharUpperBuffW(&title[0], (DWORD)title.size());
         swprintf(b, 200, L"%d / %d", sel + 1, count);
         Text(g_fRow, b, pad, y, w - pad, y + ht, acc, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
@@ -1128,12 +1148,16 @@ static int Render()
 
         int top = count > VISIBLE_ROWS ? std::max(0, std::min(sel - VISIBLE_ROWS / 2, count - VISIBLE_ROWS)) : 0;
         if (g_page < 0) {
-            for (int i = 0; i < count; ++i) Row(y, T(g_pages[i].title), i == sel, true, ROW_SUBMENU, nullptr, false);
+            for (int i = top; i < count && i < top + VISIBLE_ROWS; ++i) Row(y, PageName(g_pages[g_top[i]]), i == sel, true, ROW_SUBMENU, nullptr, false);
         } else {
             auto& items = g_pages[g_page].items;
             for (int i = top; i < count && i < top + VISIBLE_ROWS; ++i) {
                 const Item& it = items[i]; bool ok = Mapped(it);
-                if (!ok) Row(y, Label(it), i == sel, false, it.toggle ? ROW_CHECK : ROW_PLAIN, T(S_NOT_MAPPED), false);
+                if (it.info) Row(y, Label(it), i == sel, false, ROW_INFO, nullptr, false);
+                else if (it.link >= 0) Row(y, Label(it), i == sel, true, ROW_SUBMENU, nullptr, false);
+                else if (it.choice) { std::wstring c = L"‹ " + (*it.choice < (int)it.options.size() ? it.options[*it.choice] : std::wstring()) + L" ›"; Row(y, Label(it), i == sel, true, ROW_PLAIN, c.c_str(), false); }
+                else if (it.nudge) Row(y, Label(it), i == sel, true, ROW_PLAIN, L"‹ ›", false);
+                else if (!ok) Row(y, Label(it), i == sel, false, it.toggle ? ROW_CHECK : ROW_PLAIN, T(S_NOT_MAPPED), false);
                 else if (it.toggle) Row(y, Label(it), i == sel, true, ROW_CHECK, nullptr, *it.toggle);
                 else if (it.num) { swprintf(b, 200, L"‹ %.0f ›", *it.num); Row(y, Label(it), i == sel, true, ROW_PLAIN, b, false); }
                 else Row(y, Label(it), i == sel, true, ROW_PLAIN, nullptr, false);
@@ -1191,52 +1215,157 @@ static int Render()
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
-static bool Pressed(int vk, bool* was) { bool d = (GetAsyncKeyState(vk) & 0x8000) != 0; bool p = d && !*was; *was = d; return p; }
+static bool Pressed(int vk, bool* was) { bool d = shviKeyDown(vk) != 0; bool p = d && !*was; *was = d; return p; }
 // Like Pressed, but repeats while the key is held (for long lists).
 static bool Repeating(int vk, DWORD* since)
 {
-    bool d = (GetAsyncKeyState(vk) & 0x8000) != 0; DWORD now = GetTickCount();
+    bool d = shviKeyDown(vk) != 0; DWORD now = GetTickCount();
     if (!d) { *since = 0; return false; }
     if (!*since) { *since = now + 350; return true; }
     if ((int)(now - *since) >= 0) { *since = now + 45; return true; }
     return false;
 }
 
+// What an item is remembered by as a hotkey: the same in every language.
+static std::wstring IdOf(const Item& it)
+{
+    if (!it.id.empty()) return it.id;
+    if (it.link >= 0 || it.info || it.num || it.choice || it.nudge || it.capture || (!it.action && !it.toggle)) return L"";
+    if (it.text) return L"#" + std::to_wstring(it.action) + L" " + std::to_wstring(it.arg);
+    return it.own.empty() ? g_strings[it.label].t[LANG_EN] : L"";
+}
+static void Choose(Item& it)
+{
+    if (!Mapped(it)) { Toast(T(S_T_NOT_MAPPED)); return; }
+    ShviStatus s = { sizeof(ShviStatus) }; shviGetStatus(&s);
+    if (!s.ticks && it.action != ACT_RELOAD_NATIVES) { Toast(T(S_T_NO_TICK)); return; }
+    if (it.run) Run(it.run);
+    else if (it.toggle) {
+        bool on = *it.toggle = !*it.toggle;
+        if (it.onToggle) { auto f = it.onToggle; Run([f, on] { f(on); }); }
+        if (it.toggle == &t_neverWanted) Run([on] {
+            if (on) { if (S.savedWanted < 0) S.savedWanted = PLAYER::GET_MAX_WANTED_LEVEL(); }
+            else { PLAYER::_SET_DISABLE_PLAYER_WANTED_LEVEL(Player(), FALSE); PLAYER::SET_MAX_WANTED_LEVEL(S.savedWanted > 0 ? S.savedWanted : 5); S.savedWanted = -1; } });
+        if (it.toggle == &g_pad) WritePrivateProfileStringW(L"keys", L"pad", on ? L"1" : L"0", IniFile().c_str());
+    }
+    else if ((it.action == ACT_RELOAD_NATIVES && !s.ticks) || (it.action >= ACT_MARK1 && it.action <= ACT_MARK10)) DoAction(it.action);
+    else if (it.action) { g_pendingArg = it.arg; InterlockedExchange(&g_pending, it.action); }
+}
+static void RunHotkey(const std::wstring& id)
+{
+    if (!id.compare(0, 6, L"spawn ")) {
+        std::string n = Utf8(id.c_str() + 6); bool done = false;
+        EachModel([&](const SpawnModel& m, int kind) { if (!done && n == m.name) { done = true; const SpawnModel* pm = &m; Run([pm, kind] { Spawn(kind, *pm); }); } });
+        return;
+    }
+    for (auto& p : g_pages) for (auto& it : p.items) if (IdOf(it) == id) { Choose(it); if (it.toggle) Toast((std::wstring(Label(it)) + L": " + T(*it.toggle ? S_ON : S_OFF)).c_str()); return; }
+}
+static void Open(int page)
+{
+    if (g_page >= 0) g_pages[g_page].sel = g_sel;
+    if (g_pages[page].build) g_pages[page].build(g_pages[page]);
+    g_page = page; g_sel = 0; g_typing = page == g_searchPage || page == g_askPage;
+}
+
+static void AskKey(bool* held)
+{
+    for (int vk = 8; vk < 255; ++vk) held[vk] = shviKeyDown(vk) != 0;           // keys held now do not count
+    Say({ L"Press the new key (Esc: cancel, Backspace: none)", L"Yeni tuşa bas (Esc: vazgeç, Backspace: kaldır)", L"Neue Taste drücken (Esc: abbrechen, Rücktaste: keine)", L"Pulsa la tecla nueva (Esc: cancelar, Retroceso: ninguna)", L"Нажмите новую клавишу (Esc: отмена, Backspace: убрать)" }, 15000);
+}
+
 static void HandleKeys()
 {
-    static bool k[20];
-    bool toggle = Pressed(VK_F4, &k[0]);
-    static DWORD rep[8];
-    bool up = Repeating(VK_NUMPAD8, &rep[0]) | Repeating(VK_UP, &rep[1]);
-    bool down = Repeating(VK_NUMPAD2, &rep[2]) | Repeating(VK_DOWN, &rep[3]);
-    bool left = Repeating(VK_NUMPAD4, &rep[4]) | Repeating(VK_LEFT, &rep[5]);
-    bool right = Repeating(VK_NUMPAD6, &rep[6]) | Repeating(VK_RIGHT, &rep[7]);
+    static bool k[20], held[256]; static DWORD rep[8];
+    LONG pad = InterlockedExchange(&g_padPress, 0);
+    if (g_capture) {                                                           // waiting for the key to assign; Esc ends it, Backspace clears a hotkey
+        for (int vk = 8; vk < 255; ++vk) {
+            bool d = shviKeyDown(vk) != 0, p = d && !held[vk]; held[vk] = d;
+            if (!p || (vk >= VK_SHIFT && vk <= VK_MENU)) continue;
+            if (vk == VK_ESCAPE) {}
+            else if (g_capture == 2 && vk == VK_BACK) KeepHotkey(0, g_captureId);
+            else if (vk == getHookKey(VH_KEY_CONSOLE) || (g_capture == 2 && vk == g_menuKey)) { Say({ L"That key is taken", L"Bu tuş kullanılıyor", L"Diese Taste ist belegt", L"Esa tecla está ocupada", L"Эта клавиша занята" }); return; }
+            else if (g_capture == 1) { g_menuKey = vk; WritePrivateProfileStringW(L"keys", L"menu", std::to_wstring(vk).c_str(), IniFile().c_str()); g_refresh = 1; Toast(KeyName(vk).c_str()); }
+            else { KeepHotkey(vk, g_captureId); Toast((KeyName(vk) + L"  ›  " + g_captureId).c_str()); }
+            g_capture = 0; for (auto& x : k) x = true; return;
+        }
+        return;
+    }
+    static std::map<int, bool> hot;
+    for (auto& h : g_hotkeys) { bool d = shviKeyDown(h.first) != 0, p = d && !hot[h.first]; hot[h.first] = d; if (p && !g_typing) { RunHotkey(h.second); break; } }
+    bool toggle = Pressed(g_menuKey, &k[0]) | ((pad & PAD_OPEN) != 0);
+    bool up = Repeating(VK_NUMPAD8, &rep[0]) | Repeating(VK_UP, &rep[1]) | ((pad & PAD_UP) != 0);
+    bool down = Repeating(VK_NUMPAD2, &rep[2]) | Repeating(VK_DOWN, &rep[3]) | ((pad & PAD_DOWN) != 0);
+    bool left = Repeating(VK_NUMPAD4, &rep[4]) | Repeating(VK_LEFT, &rep[5]) | ((pad & PAD_LEFT) != 0);
+    bool right = Repeating(VK_NUMPAD6, &rep[6]) | Repeating(VK_RIGHT, &rep[7]) | ((pad & PAD_RIGHT) != 0);
     bool pgUp = Pressed(VK_PRIOR, &k[9]) | Pressed(VK_NUMPAD9, &k[10]), pgDown = Pressed(VK_NEXT, &k[11]) | Pressed(VK_NUMPAD3, &k[12]);
-    bool ok = Pressed(VK_NUMPAD5, &k[5]) | Pressed(VK_RETURN, &k[6]);
-    bool back = Pressed(VK_NUMPAD0, &k[7]) | Pressed(VK_BACK, &k[8]) | Pressed(VK_SUBTRACT, &k[13]);
+    bool ok = Pressed(VK_NUMPAD5, &k[5]) | Pressed(VK_RETURN, &k[6]) | ((pad & PAD_OK) != 0);
+    bool erase = Pressed(VK_BACK, &k[8]);
+    bool back = Pressed(VK_NUMPAD0, &k[7]) | Pressed(VK_SUBTRACT, &k[13]) | ((pad & PAD_BACK) != 0);
+    bool assign = Pressed(VK_ADD, &k[15]), fav = Pressed(VK_DIVIDE, &k[16]);
     if (Pressed(VK_MULTIPLY, &k[14]) && N("PLAYER_PED_ID") && N("GET_ENTITY_COORDS") && N("SET_ENTITY_COORDS")) t_fly = !t_fly;   // fly mode hotkey
-    if (toggle) { g_open = !g_open; return; }
+    if (InterlockedExchange(&g_askOpen, 0)) { g_open = 1; if (g_page != g_askPage) { int back = g_page >= 0 ? g_page : g_luaRoot; Open(g_askPage); g_pages[g_askPage].parent = back; } g_sel = 1; return; }
+    if (LONG s = InterlockedExchange(&g_luaOpenSlot, -1); s >= 0) { g_open = 1; if (g_page != s) { if (g_page >= 0 && g_page != s) g_pages[s].parent = g_page; Open(s); } return; }
+    bool luaBack = InterlockedExchange(&g_luaBack, 0) != 0; if (luaBack) back = true;
+    if (toggle) { g_open = !g_open; g_typing = g_open && (g_page == g_searchPage || g_page == g_askPage); return; }
     if (!g_open) return;
-    int count = g_page < 0 ? (int)g_pages.size() : (int)g_pages[g_page].items.size();
+    if (g_typing) {
+        bool changed = false;
+        for (int vk = 0x20; vk < 0xC0; ++vk) {
+            bool ask = g_page == g_askPage, shift = shviKeyDown(VK_SHIFT) != 0;
+            char c = (vk >= 'A' && vk <= 'Z') ? (char)(ask && shift ? vk : vk + 32) : (vk >= '0' && vk <= '9') ? (char)vk : vk == VK_SPACE ? (ask ? ' ' : '_') : vk == VK_OEM_MINUS ? (ask && !shift ? '-' : '_') : 0;
+            if (!c) continue;
+            bool d = shviKeyDown(vk) != 0, p = d && !held[vk]; held[vk] = d;
+            if (!p) continue;
+            if (ask) { Hold h; if (g_askText.size() < 40) { g_askText += c; changed = true; } }
+            else if (g_query.size() < 30) { g_query += c; changed = true; }
+        }
+        if (erase) {
+            if (g_page == g_askPage) { Hold h; if (!g_askText.empty()) { g_askText.pop_back(); changed = true; erase = false; } }
+            else if (!g_query.empty()) { g_query.pop_back(); changed = true; erase = false; }
+        }
+        if (changed) { g_pages[g_page].build(g_pages[g_page]); g_sel = g_page == g_askPage ? 1 : g_pages[g_page].items.size() > 2 ? 1 : 0; return; }
+    }
+    back |= erase;
+    int count = g_page < 0 ? (int)g_top.size() : (int)g_pages[g_page].items.size();
+    if (g_sel >= count) g_sel = std::max(0, count - 1);
+    if (back) {
+        if (g_page < 0) { g_open = 0; return; }
+        int from = g_page, to = g_pages[from].parent; g_typing = 0; g_page = to;
+        if (from == g_askPage && !luaBack) Run([] { lb::CancelAsk(); });
+        if (to < 0) { g_sel = (LONG)(std::find(g_top.begin(), g_top.end(), from) - g_top.begin()); if (g_sel >= (LONG)g_top.size()) g_sel = 0; }
+        else { if (g_pages[to].build) g_pages[to].build(g_pages[to]); g_sel = std::min(g_pages[to].sel, std::max(0, (int)g_pages[to].items.size() - 1)); }
+        return;
+    }
+    if (!count) return;
     if (up) g_sel = (g_sel + count - 1) % count;
     if (down) g_sel = (g_sel + 1) % count;
     if (pgUp) g_sel = std::max(0, (int)g_sel - VISIBLE_ROWS);
     if (pgDown) g_sel = std::min(count - 1, (int)g_sel + VISIBLE_ROWS);
-    if (back) { if (g_page < 0) g_open = 0; else { g_sel = g_page; g_page = -1; } return; }
-    if (g_page >= 0 && (left || right)) {
-        Item& it = g_pages[g_page].items[g_sel];
+    if (g_page < 0) { if (ok) Open(g_top[g_sel]); return; }
+    Item& it = g_pages[g_page].items[g_sel];
+    if (left || right) {
+        int dir = right ? 1 : -1;
         if (it.num) *it.num = std::max(it.lo, std::min(it.hi, *it.num + (right ? it.step : -it.step)));
+        if (it.nudge) { auto f = it.nudge; Run([f, dir] { f(dir); }); }
+        if (it.choice && !it.options.empty()) { int n = (int)it.options.size(), at = *it.choice = (*it.choice + dir + n) % n; if (it.onChoice) { auto f = it.onChoice; Run([f, at] { f(at); }); } }
+    }
+    if (assign) {
+        std::wstring id = IdOf(it);
+        if (id.empty()) Say({ L"This row cannot have a hotkey", L"Bu satıra kısayol atanamaz", L"Diese Zeile kann keine Kurztaste haben", L"Esta fila no admite atajo", L"Для этой строки нельзя назначить клавишу" });
+        else { g_capture = 2; g_captureId = id; AskKey(held); return; }
+    }
+    if (fav && it.favKey) {
+        Hold h; auto f = std::find(g_favs.begin(), g_favs.end(), it.favKey);
+        if (f == g_favs.end()) { g_favs.push_back(it.favKey); Say({ L"Added to the favourites", L"Favorilere eklendi", L"Zu den Favoriten hinzugefügt", L"Añadido a favoritos", L"Добавлено в избранное" }); }
+        else { g_favs.erase(f); Say({ L"Removed from the favourites", L"Favorilerden çıkarıldı", L"Aus den Favoriten entfernt", L"Quitado de favoritos", L"Удалено из избранного" }); }
+        SaveFavs(); g_refresh = 1; return;
     }
     if (ok) {
-        if (g_page < 0) { g_page = g_sel; g_sel = 0; return; }
-        Item& it = g_pages[g_page].items[g_sel];
-        if (it.num) return;
-        if (!Mapped(it)) { Toast(T(S_T_NOT_MAPPED)); return; }
-        ShviStatus s = { sizeof(ShviStatus) }; shviGetStatus(&s);
-        if (!s.ticks && it.action != ACT_RELOAD_NATIVES) { Toast(T(S_T_NO_TICK)); return; }
-        if (it.toggle) *it.toggle = !*it.toggle;
-        else if ((it.action == ACT_RELOAD_NATIVES && !s.ticks) || (it.action >= ACT_MARK1 && it.action <= ACT_MARK10)) DoAction(it.action);
-        else { g_pendingArg = it.arg; InterlockedExchange(&g_pending, it.action); }
+        if (it.info || it.num || it.nudge) return;
+        if (it.link >= 0) { Open(it.link); return; }
+        if (it.choice) { if (it.onChoice) { auto f = it.onChoice; int at = *it.choice; Run([f, at] { f(at); }); } return; }
+        if (it.capture) { g_capture = 1; AskKey(held); return; }
+        Choose(it); return;
     }
 }
 
@@ -1257,6 +1386,7 @@ static DWORD WINAPI OverlayThread(void*)
         g_focus = focus;
         PublishPedDefs();
         if (focus) HandleKeys();
+        if (InterlockedExchange(&g_refresh, 0) && g_page >= 0 && g_pages[g_page].build) { Page& p = g_pages[g_page]; p.build(p); if (g_sel >= (LONG)p.items.size()) g_sel = std::max(0, (int)p.items.size() - 1); }
         if (GetTickCount() - lastDraw < 30) continue;
         lastDraw = GetTickCount();
         HWND game = nullptr; if (focus) EnumWindows(FindGameWnd, (LPARAM)&game);
@@ -1271,9 +1401,11 @@ static DWORD WINAPI OverlayThread(void*)
             SIZE size = { g_cw, h };
             BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
             UpdateLayeredWindow(g_wnd, nullptr, &at, &size, g_mem, &src, 0, &bf, ULW_ALPHA);
+            RECT gc; GetClientRect(game, &gc);
+            if (gc.right > 0 && gc.bottom > 0) NotePreview((P(48) + g_cw + P(10)) / (float)gc.right, P(48) / (float)gc.bottom, g_cw * 0.8f / gc.right);
             if (!shown) { ShowWindow(g_wnd, SW_SHOWNOACTIVATE); shown = true; }
             SetWindowPos(g_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-        } else if (shown) { ShowWindow(g_wnd, SW_HIDE); shown = false; }
+        } else { NotePreview(0, 0, 0); if (shown) { ShowWindow(g_wnd, SW_HIDE); shown = false; } }
     }
 }
 
@@ -1286,8 +1418,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
         BuildWeaponsPage();
         BuildModelPage();
         BuildVehiclePage();                                    // after SetLanguage: labels carry translated suffixes
-        GetModuleFileNameW(inst, g_dir, MAX_PATH);
-        wchar_t* slash = wcsrchr(g_dir, L'\\'); if (slash) *slash = 0;
+        shviModFolder(inst, g_dir, MAX_PATH);
+        BuildExtraPages();
+        for (int i = 0; i < (int)g_pages.size(); ++i) if (g_pages[i].parent < 0) g_top.push_back(i);
+        // the pages for finding natives come last
+        std::stable_partition(g_top.begin(), g_top.end(), [](int i) { return g_pages[i].title != S_PAGE_RECORD && g_pages[i].title != S_PAGE_DIAG; });
         scriptRegister(inst, ScriptMain);
         CreateThread(nullptr, 0, OverlayThread, nullptr, 0, nullptr);
     } else if (reason == DLL_PROCESS_DETACH) scriptUnregister(inst);

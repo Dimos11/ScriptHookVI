@@ -1,4 +1,4 @@
-// ScriptHookVI core - script hook for the Series build of GTA VI running under darner.
+// ScriptHookVI core - script hook for the Series build of GTA VI running under darner, larp or VIctory.
 //
 // What it does, in order:
 //   1. waits until the title's code is mapped into the process and scans it for native handlers
@@ -19,9 +19,11 @@
 #include <vector>
 #include <algorithm>
 #include <unordered_map>
+#include <string>
 #include "scan.h"
+#include "bridge.h"
 
-#define SHVI_VERSION "0.9.1"
+#define SHVI_VERSION "0.10.0"
 #define EXPORT extern "C" __declspec(dllexport)
 
 typedef uint64_t u64; typedef uint8_t u8;
@@ -31,7 +33,7 @@ struct NativeCtx { u64* args; u64* ret; int32_t argc; int32_t pad; u64 unknown[2
 typedef void (*NativeHandler)(NativeCtx*);
 
 struct NativeRec {
-    u64 hash; u8* addr; u8 orig; u8 prologue; bool padded;
+    u64 hash; u8* addr; u8 orig; u8 prologue; bool padded; volatile LONG reserved, faults; DWORD faultAt;
     volatile LONG armed, rounds, lastRound, samples;
     DWORD tid; u64 caller;
     int32_t argc[2]; u64 a[2][6]; u64 r[2][4]; LONG haveRet[2];
@@ -42,7 +44,7 @@ static HMODULE g_self;
 static wchar_t g_root[MAX_PATH];   // folder of ScriptHookVI.dll (the game folder)
 static wchar_t g_mods[MAX_PATH];   // <game>\mods
 static wchar_t g_dir[MAX_PATH];    // <game>\mods\ScriptHookVI : the core's own settings, log, trace, natives.ini
-static CRITICAL_SECTION g_logLock, g_scriptLock;
+static CRITICAL_SECTION g_logLock, g_scriptLock, g_armLock;
 static FILE* g_log;
 
 static std::vector<NativeRec> g_nat;                    // sorted by address, never resized after the scan
@@ -54,7 +56,7 @@ static u8* g_relayPage; static size_t g_relayUsed;
 static u8* g_retStub;
 
 // settings (ScriptHookVI.ini)
-static int cfg_trace = 1, cfg_traceReturns = 1, cfg_traceMinutes = 10, cfg_roundMs = 1000, cfg_minTickMs = 4, cfg_loadAsi = 1;
+static int cfg_trace = 0, cfg_traceReturns = 1, cfg_traceMinutes = 10, cfg_roundMs = 1000, cfg_minTickMs = 4, cfg_loadAsi = 1;
 static u64 cfg_tickNative = 0;
 static char cfg_language[8] = "auto";                  // auto | en | tr | de | es | ru
 
@@ -67,10 +69,10 @@ struct Script { HMODULE mod; void (*fn)(); LPVOID fiber; DWORD wakeAt; bool dead
 static std::vector<Script*> g_scripts; static Script* g_cur;
 
 typedef void (*KeyboardHandler)(DWORD, WORD, BYTE, BOOL, BOOL, BOOL, BOOL);
-static std::vector<KeyboardHandler> g_keyHandlers;
+static std::vector<KeyboardHandler> g_keyHandlers; static volatile LONG g_keyBusy;
 
 // ---------------------------------------------------------------------------------------------- log
-static void Log(const char* fmt, ...)
+void ShviLogV(const char* fmt, va_list a)
 {
     EnterCriticalSection(&g_logLock);
     if (!g_log) { wchar_t p[MAX_PATH]; swprintf(p, MAX_PATH, L"%s\\ScriptHookVI.log", g_dir); 
@@ -79,11 +81,12 @@ static void Log(const char* fmt, ...)
     if (g_log) {
         SYSTEMTIME t; GetLocalTime(&t);
         fprintf(g_log, "[%02d:%02d:%02d.%03d %lu] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, GetCurrentProcessId());
-        va_list a; va_start(a, fmt); vfprintf(g_log, fmt, a); va_end(a);
+        vfprintf(g_log, fmt, a);
         fputc('\n', g_log); fflush(g_log);
     }
     LeaveCriticalSection(&g_logLock);
 }
+static void Log(const char* fmt, ...) { va_list a; va_start(a, fmt); ShviLogV(fmt, a); va_end(a); }
 
 static void LoadConfig()
 {
@@ -92,17 +95,19 @@ static void LoadConfig()
         FILE* f = _wfopen(ini, L"w");
         if (f) {
             fputs("; ScriptHookVI settings. Read at game start.\n[core]\n"
-                  "; 1 = write ScriptHookVI_trace.tsv (which natives the game's scripts call, with arguments)\ntrace=1\n"
+                  "; 1 = write ScriptHookVI_trace.tsv (which natives the game's scripts call, with arguments); for finding natives, costs speed\ntrace=0\n"
                   "; 1 = also record what each traced native returned\ntrace_returns=1\n"
                   "; how long the survey keeps running after the game starts\ntrace_minutes=60\n"
                   "; hash of the native to hook for the script tick; 0 = pick one automatically\ntick_native=0\n"
                   "; smallest gap between two script ticks, in ms\nmin_tick_ms=4\n"
                   "; 1 = load *.asi mods from this folder\nload_asi=1\n"
-                  "; language of the trainer and of mods that use shviLanguage(): auto (Windows display language), en, tr, de, es, ru\nlanguage=auto\n", f);
+                  "; language of the trainer and of mods that use shviLanguage(): auto (Windows display language), en, tr, de, es, ru\nlanguage=auto\n"
+                  "\n[keys]\n; native console (a key name such as F11, Home, Num 5, or none)\nconsole_key=F11\n"
+                  "; reloads the mods that allow it; none = off\nreload_key=none\n", f);
             fclose(f);
         }
     }
-    cfg_trace = GetPrivateProfileIntW(L"core", L"trace", 1, ini);
+    cfg_trace = GetPrivateProfileIntW(L"core", L"trace", 0, ini);
     cfg_traceReturns = GetPrivateProfileIntW(L"core", L"trace_returns", 1, ini);
     cfg_traceMinutes = GetPrivateProfileIntW(L"core", L"trace_minutes", 60, ini);
     cfg_minTickMs = GetPrivateProfileIntW(L"core", L"min_tick_ms", 4, ini);
@@ -167,8 +172,9 @@ static bool AdoptRange(u8* lo, u8* hi, void* base)
     return true;
 }
 
-// The host maps the title as a module named <host>-image-<id>.dll (darner-image-..., larp-image-...); the
-// title's is the one with ~95 MB of code.
+// The host maps the title as a module named <host>-image-<id>.dll (darner-image-..., larp-image-...,
+// bogdy-image-...). Every fork of these runtimes uses its own name in front, so any name is accepted; the
+// title's module is told from the small ones by its ~95 MB of code, and AdoptRange checks what is in it.
 // Cheap: only the module list is read, no memory is scanned until the right module is there.
 static bool FindGameModule()
 {
@@ -178,7 +184,7 @@ static bool FindGameModule()
     for (DWORD i = 0; i < n; ++i) {
         wchar_t name[MAX_PATH];
         if (!K32GetModuleBaseNameW(GetCurrentProcess(), mods[i], name, MAX_PATH)) continue;
-        if (_wcsnicmp(name, L"darner-image-", 13) && _wcsnicmp(name, L"larp-image-", 11)) continue;
+        if (!wcsstr(_wcslwr(name), L"-image-")) continue;
         u8* base = (u8*)mods[i];
         __try {
             IMAGE_NT_HEADERS64* nt = (IMAGE_NT_HEADERS64*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
@@ -357,6 +363,8 @@ static LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+static NativeRec* Find(u64 hash) { auto it = g_byHash.find(hash); return it == g_byHash.end() ? nullptr : it->second; }
+
 static void BuildRetStub()
 {
     static const u8 code[32] = {
@@ -388,10 +396,26 @@ static void ArmAll()
     NativeRec* tick = g_tickRec;
     for (auto& r : g_nat) {
         if (!r.padded || &r == tick) continue;                             // only starts we are certain about
-        if (InterlockedExchange(&r.armed, 1)) continue;                    // still armed from the last round
-        if (PokeByte(r.addr, 0xCC)) ++n; else { r.armed = 0; ++failed; }
+        EnterCriticalSection(&g_armLock);
+        if (!r.reserved && !InterlockedExchange(&r.armed, 1)) {             // else: hooked by a mod, or still armed from the last round
+            u8 now = *r.addr; if (now != 0xCC) r.orig = now;               // another hook may have patched it since the scan
+            if (PokeByte(r.addr, 0xCC)) ++n; else { r.armed = 0; ++failed; }
+        }
+        LeaveCriticalSection(&g_armLock);
     }
     if (first) { Log("survey armed on %d handlers (%d could not be written)", n, failed); first = false; }
+}
+
+// The handler of a native, for code that reads its bytes or hooks it: the survey leaves that native alone from now on.
+static u8* Reserve(NativeRec* r)
+{
+    if (!r->reserved) {
+        EnterCriticalSection(&g_armLock);
+        InterlockedExchange(&r->reserved, 1);
+        if (InterlockedExchange(&r->armed, 0)) PokeByte(r->addr, r->orig);
+        LeaveCriticalSection(&g_armLock);
+    }
+    return r->addr;
 }
 
 static void DisarmAll()
@@ -472,6 +496,7 @@ static void CALLBACK FiberProc(void* param)
     for (;;) SwitchToFiber(g_mainFiber);
 }
 
+static void HotReload();
 static void RunScripts()
 {
     EnterCriticalSection(&g_scriptLock);
@@ -480,7 +505,7 @@ static void RunScripts()
     DWORD now = GetTickCount();
     for (Script* s : list) {
         if (s->dead) continue;
-        if (!s->fiber) s->fiber = CreateFiber(0x80000, FiberProc, s);
+        if (!s->fiber) s->fiber = CreateFiber(0x100000, FiberProc, s);
         if (!s->fiber || (LONG)(now - s->wakeAt) < 0) continue;
         g_cur = s; SwitchToFiber(s->fiber); g_cur = nullptr;
     }
@@ -489,24 +514,70 @@ static void RunScripts()
 // Entered from the relay at the start of the hooked native, on whatever thread called it. The game runs
 // its scripts on a pool of threads, so the mods are not pinned to one: whichever thread gets here first
 // runs them (one thread at a time), and a script's fiber simply continues on the next caller's thread.
+//
+// Many flags of peds and entities (visible, invincible, frozen, ...) belong to the game script thread that set
+// them and can only be cleared under the same one. So once it is known which game script thread calls in on the
+// most frames, the mods run under that one only, once per game frame (learned from ViceHook). Until then, and
+// while a new one has to be picked because its script ended, any of them will do.
 static volatile LONG g_tickLock;
+static NativeHandler g_frameCount, g_thisThread;
+static int CallInt(NativeHandler h) { u64 ret[4] = {}; NativeCtx c; memset(&c, 0, sizeof c); c.ret = ret; h(&c); return (int)ret[0]; }
+struct Caller { int id, frames, last; };
+static std::vector<Caller> g_callers; static int g_pinned = -1, g_pinnedSeen, g_electFrom = -1, g_lastFrame = -1;
+static bool MayTick(int frame, int thread)
+{
+    if (g_pinned >= 0) {
+        if (thread == g_pinned) { g_pinnedSeen = frame; return true; }
+        if (frame - g_pinnedSeen < 45 && frame >= g_pinnedSeen) return false;
+        Log("game script thread %d stopped calling; picking another", g_pinned);
+        g_pinned = -1; g_electFrom = -1;
+    }
+    if (g_electFrom < 0 || frame < g_electFrom) { g_electFrom = frame; g_callers.clear(); }
+    Caller* me = nullptr; for (auto& c : g_callers) if (c.id == thread) me = &c;
+    if (!me) g_callers.push_back({ thread, 1, frame }); else if (me->last != frame) { ++me->frames; me->last = frame; }
+    if (frame - g_electFrom >= 60) {
+        Caller* best = &g_callers[0]; for (auto& c : g_callers) if (c.frames > best->frames) best = &c;
+        g_pinned = best->id; g_pinnedSeen = frame;
+        Log("mods run in game script thread %d (called in %d of %d frames, %zu threads seen)", g_pinned, best->frames, frame - g_electFrom, g_callers.size());
+    }
+    return true;
+}
+static void TickBody()
+{
+    if (g_frameCount && g_thisThread) {
+        int frame = CallInt(g_frameCount), thread = CallInt(g_thisThread);
+        // a counter that stands still (no world yet) must not stop the mods: they get a tick every 100 ms then
+        if (frame == g_lastFrame && GetTickCount() - g_lastTickAt < 100) return;
+        if (thread > 0 && frame != g_lastFrame && !MayTick(frame, thread)) return;
+        g_lastFrame = frame;
+    }
+    g_scriptTid = GetCurrentThreadId();
+    g_mainFiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(nullptr);
+    if (g_mainFiber) { ShviTickBegin(); RunScripts(); HotReload(); ShviTickEnd(); }
+    g_lastTickAt = GetTickCount();
+    InterlockedIncrement(&g_tickCount);
+}
 static void OnTick()
 {
     if (GetTickCount() - g_lastTickAt < (DWORD)cfg_minTickMs) return;
     if (InterlockedCompareExchange(&g_tickLock, 1, 0) != 0) return;         // busy, or a native called by a mod itself
-    g_scriptTid = GetCurrentThreadId();
-    g_mainFiber = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(nullptr);
-    if (g_mainFiber) RunScripts();
-    g_lastTickAt = GetTickCount();
-    InterlockedIncrement(&g_tickCount);
+    ShviOwnCalls(true);
+    TickBody();
+    ShviOwnCalls(false);
     InterlockedExchange(&g_tickLock, 0);
 }
 
+static u8 g_tickSaved[5], g_tickJmp[5];                      // what the detour replaced, and the detour itself
 static bool InstallTick(NativeRec* r, DWORD tid)
 {
-    if (r->prologue < 5) return false;
+    // Another script hook in the same process (VIctory ships ViceHook) may already have its own jmp at the start
+    // of this native. Ours then goes in front of it and passes the call on to it, so both keep ticking.
+    bool chained = r->addr[0] == 0xE9;
+    if (!chained && r->prologue < 5) return false;
     // whole prologue instructions covering at least 5 bytes
-    size_t n = 0; while (n < 5) { size_t l = ShviPrologueInsn(r->addr + n); if (!l) return false; n += l; }
+    size_t n = 0; while (!chained && n < 5) { size_t l = ShviPrologueInsn(r->addr + n); if (!l) return false; n += l; }
+    u8* resume = chained ? r->addr + 5 + *(int32_t*)(r->addr + 1) : r->addr + n;
+    memcpy(g_tickSaved, r->addr, 5);
     u8* relay = RelayAlloc(64); if (!relay) return false;
     u8* p = relay;
     static const u8 pre[] = { 0x51, 0x48, 0x83, 0xEC, 0x20, 0xFF, 0x15, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x20, 0x59 };
@@ -514,7 +585,7 @@ static bool InstallTick(NativeRec* r, DWORD tid)
     p += sizeof pre;
     memcpy(p, r->addr, n); p += n;                           // the displaced prologue
     *p++ = 0xFF; *p++ = 0x25; *(int32_t*)p = 0; p += 4;      // jmp [rip+0]
-    *(u64*)p = (u64)(r->addr + n); p += 8;
+    *(u64*)p = (u64)resume; p += 8;
     u64 fn = (u64)&OnTick; memcpy(p, &fn, 8);
     *(int32_t*)(relay + 7) = (int32_t)(p - (relay + 11));    // X for the call
     FlushInstructionCache(GetCurrentProcess(), relay, 64);
@@ -522,13 +593,13 @@ static bool InstallTick(NativeRec* r, DWORD tid)
     if (InterlockedExchange(&r->armed, 0)) WriteCode(r->addr, &r->orig, 1);
     g_scriptTid = tid; g_tickRelay = relay; g_tickRec = r;
     // hot patch: int3 first (the vectored handler sends callers to the relay), then the tail, then the jmp opcode
-    u8 jmp[5] = { 0xE9 }; *(int32_t*)(jmp + 1) = (int32_t)(relay - (r->addr + 5));
+    u8* jmp = g_tickJmp; jmp[0] = 0xE9; *(int32_t*)(jmp + 1) = (int32_t)(relay - (r->addr + 5));
     static const u8 cc = 0xCC;
     if (!WriteCode(r->addr, &cc, 1)) { g_tickRec = nullptr; return false; }
     Sleep(30);
     WriteCode(r->addr + 1, jmp + 1, 4);
     WriteCode(r->addr, jmp, 1);
-    Log("tick hook installed on native %016llX (rva %llx), script thread %lu", r->hash, (u64)(r->addr - g_base), tid);
+    Log("tick hook installed on native %016llX (rva %llx), script thread %lu%s", r->hash, (u64)(r->addr - g_base), tid, chained ? ", in front of another hook" : "");
     return true;
 }
 
@@ -536,7 +607,12 @@ static void RemoveTick()
 {
     NativeRec* r = g_tickRec; if (!r) return;
     static const u8 cc = 0xCC;
-    u8 orig[8]; memcpy(orig, g_tickRelay + 16, 5);           // displaced bytes live in the relay
+    const u8* orig = g_tickSaved;
+    if (memcmp(r->addr, g_tickJmp, 5)) {                     // somebody else changed the code since: not ours to put back
+        g_tickRec = nullptr;
+        Log("tick hook on native %016llX was replaced by another hook; left as it is", r->hash);
+        return;
+    }
     WriteCode(r->addr, &cc, 1);
     Sleep(30);
     WriteCode(r->addr + 1, orig + 1, 4);
@@ -559,7 +635,7 @@ static bool ChooseTick(int activeRounds)
     NativeRec* pick = nullptr;
     auto usable = [](NativeRec& r) { return r.prologue >= 5 && r.padded && r.rounds >= 6 && g_round - r.lastRound <= 1; };
     auto pp = g_byHash.find(0x6471F11FF69D8A77ull);                         // PLAYER_PED_ID
-    if (pp != g_byHash.end() && usable(*pp->second)) pick = pp->second;
+    if (pp != g_byHash.end() && (usable(*pp->second) || (pp->second->orig == 0xE9 && pp->second->rounds >= 6 && g_round - pp->second->lastRound <= 1))) pick = pp->second;
     if (!pick) for (auto& r : g_nat) if (usable(r) && (!pick || r.rounds > pick->rounds)) pick = &r;
     if (!pick) return false;
     Log("survey: tick candidate %016llX, called in %ld rounds (of %d with script activity), thread %lu", pick->hash, pick->rounds, activeRounds, pick->tid);
@@ -567,6 +643,90 @@ static bool ChooseTick(int activeRounds)
 }
 
 // ---------------------------------------------------------------------------------------------- threads
+struct Mod { std::wstring name, path; HMODULE module; DWORD error; bool reloadable; };
+struct Unload { HMODULE module; void (*fn)(); };
+static std::vector<Mod> g_modList; static std::vector<Unload> g_unload;   // both under g_scriptLock
+static volatile LONG g_reloadAsked; static int g_copies;
+
+// Does the file export 'name'? Mapped as data: nothing in it runs.
+static bool FileExports(const wchar_t* path, const char* name)
+{
+    HMODULE h = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE);
+    if (!h) return false;
+    u8* base = (u8*)((uintptr_t)h & ~(uintptr_t)3); bool found = false;
+    __try {
+        IMAGE_NT_HEADERS64* nt = (IMAGE_NT_HEADERS64*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+        DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+        if (rva) {
+            IMAGE_EXPORT_DIRECTORY* e = (IMAGE_EXPORT_DIRECTORY*)(base + rva); DWORD* names = (DWORD*)(base + e->AddressOfNames);
+            for (DWORD i = 0; i < e->NumberOfNames && !found; ++i) found = !strcmp((char*)base + names[i], name);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    FreeLibrary(h);
+    return found;
+}
+
+// A mod that exports ShviHotReload can be rebuilt and reloaded while the game runs: it is loaded from a copy, so
+// its own file stays free. Every other mod is loaded in place and stays until the game ends, because a mod with
+// threads or hooks of its own would crash the game when unloaded.
+static bool LoadMod(const wchar_t* name, const wchar_t* full)
+{
+    bool reloadable = FileExports(full, "ShviHotReload");
+    wchar_t load[MAX_PATH]; wcscpy_s(load, full);
+    if (reloadable) {
+        wchar_t dir[MAX_PATH]; GetTempPathW(MAX_PATH, dir); wcscat_s(dir, L"ScriptHookVI"); CreateDirectoryW(dir, nullptr);
+        if (!g_copies) {                                                    // what earlier runs left; files still in use stay
+            wchar_t pat[MAX_PATH]; WIN32_FIND_DATAW fd; swprintf(pat, MAX_PATH, L"%s\\*.asi", dir);
+            HANDLE h = FindFirstFileW(pat, &fd);
+            if (h != INVALID_HANDLE_VALUE) { do { wchar_t f[MAX_PATH]; swprintf(f, MAX_PATH, L"%s\\%s", dir, fd.cFileName); DeleteFileW(f); } while (FindNextFileW(h, &fd)); FindClose(h); }
+        }
+        wchar_t copy[MAX_PATH]; swprintf(copy, MAX_PATH, L"%s\\%lu-%d-%s", dir, GetCurrentProcessId(), ++g_copies, wcsrchr(full, L'\\') + 1);
+        if (CopyFileW(full, copy, FALSE)) wcscpy_s(load, copy); else reloadable = false;
+    }
+    HMODULE m = LoadLibraryExW(load, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    DWORD err = m ? 0 : GetLastError();
+    EnterCriticalSection(&g_scriptLock); g_modList.push_back({ name, full, m, err, reloadable && m }); LeaveCriticalSection(&g_scriptLock);
+    if (m) Log("mod %ls: loaded %ls%s", name, wcsrchr(full, L'\\') + 1, reloadable ? " (can be reloaded)" : "");
+    else Log("mod %ls: FAILED to load %ls (error %lu%s)", name, wcsrchr(full, L'\\') + 1, err, err == 127 ? ": it needs a newer ScriptHookVI" : "");
+    return m != nullptr;
+}
+
+static void CallGuarded(void (*fn)()) { __try { fn(); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("unload handler %p crashed (exception %08lx)", fn, GetExceptionCode()); } }
+
+// On the script thread between two frames, so no mod script is running.
+static void HotReload()
+{
+    if (!InterlockedExchange(&g_reloadAsked, 0)) return;
+    EnterCriticalSection(&g_scriptLock); std::vector<Mod> old = g_modList; LeaveCriticalSection(&g_scriptLock);
+    int n = 0;
+    for (auto& m : old) {
+        if (!m.reloadable) continue;
+        std::vector<Unload> un;
+        EnterCriticalSection(&g_scriptLock);
+        for (auto& u : g_unload) if (u.module == m.module) un.push_back(u);
+        g_unload.erase(std::remove_if(g_unload.begin(), g_unload.end(), [&](Unload& u) { return u.module == m.module; }), g_unload.end());
+        LeaveCriticalSection(&g_scriptLock);
+        for (auto& u : un) CallGuarded(u.fn);
+        MODULEINFO mi = {}; K32GetModuleInformation(GetCurrentProcess(), m.module, &mi, sizeof mi);
+        u8* lo = (u8*)mi.lpBaseOfDll; u8* hi = lo + mi.SizeOfImage;
+        ShviDropMod(lo, hi);                                                 // its native watchers
+        EnterCriticalSection(&g_scriptLock);
+        g_keyHandlers.erase(std::remove_if(g_keyHandlers.begin(), g_keyHandlers.end(), [&](KeyboardHandler k) { return (u8*)k >= lo && (u8*)k < hi; }), g_keyHandlers.end());
+        for (auto it = g_scripts.begin(); it != g_scripts.end();) {
+            if ((*it)->mod != m.module) { ++it; continue; }
+            if ((*it)->fiber) DeleteFiber((*it)->fiber);
+            delete *it; it = g_scripts.erase(it);
+        }
+        g_modList.erase(std::remove_if(g_modList.begin(), g_modList.end(), [&](Mod& x) { return x.module == m.module; }), g_modList.end());
+        while (g_keyBusy) { LeaveCriticalSection(&g_scriptLock); Sleep(1); EnterCriticalSection(&g_scriptLock); }   // the key thread may be inside one of its handlers
+        LeaveCriticalSection(&g_scriptLock);
+        FreeLibrary(m.module);
+        LoadMod(m.name.c_str(), m.path.c_str()); ++n;
+    }
+    Log("reload: %d mod(s) reloaded", n);
+    char t[80]; snprintf(t, sizeof t, n ? "%d mod(s) reloaded" : "No mod can be reloaded (none exports ShviHotReload)", n); ShviToast(t);
+}
+
 // Mods live in <game>\mods\<ModName>\ : every .asi directly inside a mod's folder is loaded, and the mod keeps
 // its own settings and logs there. Removing a mod = deleting its folder; a folder whose name starts with
 // '_' or '.' is skipped (a quick way to switch a mod off). Loose .asi files are refused on purpose.
@@ -595,15 +755,24 @@ static void LoadAsiMods()
         ++mods;
         do {
             wchar_t full[MAX_PATH]; swprintf(full, MAX_PATH, L"%s\\%s", dir, f2.cFileName);
-            HMODULE m = LoadLibraryExW(full, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-            if (m) { ++loaded; Log("mod %ls: loaded %ls", fd.cFileName, f2.cFileName); }
-            else Log("mod %ls: FAILED to load %ls (error %lu)", fd.cFileName, f2.cFileName, GetLastError());
+            if (LoadMod(fd.cFileName, full)) ++loaded;
         } while (FindNextFileW(h2, &f2));
         FindClose(h2);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     Log("mods: %d folder(s), %d file(s) loaded", mods, loaded);
 }
+
+// Hands one key change to the mods' keyboard handlers.
+static void SendKey(int vk, bool isDown, BOOL alt)
+{
+    EnterCriticalSection(&g_scriptLock);
+    std::vector<KeyboardHandler> hs = g_keyHandlers; InterlockedIncrement(&g_keyBusy);
+    LeaveCriticalSection(&g_scriptLock);
+    for (auto h : hs) h((DWORD)vk, 1, (BYTE)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC), FALSE, alt, !isDown, !isDown);
+    InterlockedDecrement(&g_keyBusy);
+}
+void ShviSendKey(int vk, bool isDown) { SendKey(vk, isDown, ShviKeyRaw(VK_MENU)); }
 
 static DWORD WINAPI KeyThread(void*)
 {
@@ -614,14 +783,11 @@ static DWORD WINAPI KeyThread(void*)
         if (g_keyHandlers.empty()) continue;
         DWORD wp = 0; GetWindowThreadProcessId(GetForegroundWindow(), &wp);
         bool focus = wp == pid;
-        BOOL alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        BOOL alt = ShviKeyRaw(VK_MENU);
         for (int vk = 1; vk < 256; ++vk) {
-            bool d = focus && (GetAsyncKeyState(vk) & 0x8000);
+            bool d = focus && ShviKeyRaw(vk);
             if (d == down[vk]) continue;
-            EnterCriticalSection(&g_scriptLock);
-            std::vector<KeyboardHandler> hs = g_keyHandlers;
-            LeaveCriticalSection(&g_scriptLock);
-            for (auto h : hs) h((DWORD)vk, 1, 0, FALSE, alt, down[vk], !d);
+            if (!(vk >= VK_GAMEPAD_A && vk <= VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT) && !ShviKeyTaken(vk)) SendKey(vk, d, alt);
             down[vk] = d;
         }
     }
@@ -639,7 +805,14 @@ static DWORD WINAPI Worker(void*)
         if (i == 600) { Log("no game code after 10 minutes; this process is not running the game. Idle."); return 0; }
         Sleep(1000);
     }
+    for (const wchar_t* ac : { L"BEClient_x64.dll", L"BEClient.dll", L"EasyAntiCheat_EOS.dll", L"EasyAntiCheat_x64.dll", L"EasyAntiCheat.dll" })
+        if (GetModuleHandleW(ac)) { Log("anti-cheat %ls is loaded: ScriptHookVI stays off (story mode only)", ac); return 0; }
+    if (HMODULE vh = GetModuleHandleW(L"ViceHook.dll")) Log("ViceHook is in this process too (module %p); both can run side by side", vh);
     if (!AllocRelayPage()) return 0;
+    if (NativeRec* r = Find(0x030EFF3E882056A7ull)) if (NativeRec* t = Find(0x9410969FAAADA3CBull)) {   // GET_FRAME_COUNT, GET_ID_OF_THIS_THREAD
+        g_frameCount = (NativeHandler)Reserve(r); g_thisThread = (NativeHandler)Reserve(t);
+    }
+    ShviBridgeStart();
     BuildRetStub();
     g_tls = TlsAlloc();
     g_startMs = GetTickCount();
@@ -708,25 +881,43 @@ EXPORT void scriptWait(DWORD time)
     } else Sleep(time);
 }
 
-static thread_local u64 t_args[32]; static thread_local u64 t_ret[8]; static thread_local int t_argc; static thread_local u64 t_hash;
+static thread_local u64 t_args[32]; static thread_local u64 t_ret[16]; static thread_local int t_argc; static thread_local u64 t_hash;
 
 EXPORT void nativeInit(UINT64 hash) { t_hash = hash; t_argc = 0; }
 EXPORT void nativePush64(UINT64 val) { if (t_argc < 32) t_args[t_argc++] = val; }
 
-static bool CallGuarded(NativeHandler fn, NativeCtx* ctx)
+static DWORD CallHandler(NativeHandler fn, NativeCtx* ctx)
 {
-    __try { fn(ctx); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    __try { fn(ctx); return 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return GetExceptionCode(); }
 }
-EXPORT PUINT64 nativeCall()
+static thread_local DWORD t_fault;
+DWORD ShviLastFault() { return t_fault; }
+static void UnknownNative(u64 hash)
 {
-    memset(t_ret, 0, sizeof t_ret);
-    auto it = g_byHash.find(t_hash);
-    if (!g_ready || it == g_byHash.end()) { Log("nativeCall: unknown native %016llX", t_hash); return t_ret; }
+    static std::vector<u64> told;                                           // once per native
+    EnterCriticalSection(&g_scriptLock);
+    bool first = std::find(told.begin(), told.end(), hash) == told.end(); if (first) told.push_back(hash);
+    LeaveCriticalSection(&g_scriptLock);
+    if (first) Log("nativeCall: unknown native %016llX", hash);
+}
+// A native that fails three times in a row is left alone for 10 s: each failure is caught, but the game is left in
+// the middle of the call, and hundreds of them bring it down.
+UINT64* ShviNativeCall(bool guard)
+{
+    memset(t_ret, 0, sizeof t_ret); t_fault = 0;
+    NativeRec* r = g_ready ? Find(t_hash) : nullptr;
+    if (!r) { UnknownNative(t_hash); return t_ret; }
+    if (guard && r->faults >= 3) { if (GetTickCount() - r->faultAt < 10000) return t_ret; r->faults = 0; }
     NativeCtx ctx; memset(&ctx, 0, sizeof ctx);
-    ctx.args = t_args; ctx.ret = t_ret; ctx.argc = t_argc;
-    if (!CallGuarded((NativeHandler)it->second->addr, &ctx)) Log("nativeCall: native %016llX raised an exception (argc %d)", t_hash, t_argc);
+    ctx.args = t_args; ctx.ret = t_ret; ctx.argc = t_argc; ctx.pad = 4;     // pad: the size of the result buffer, as the game's calls have it
+    DWORD code = CallHandler((NativeHandler)r->addr, &ctx);
+    if (!code) { r->faults = 0; return t_ret; }
+    t_fault = code; r->faultAt = GetTickCount(); memset(t_ret, 0, sizeof t_ret);
+    LONG n = InterlockedIncrement(&r->faults);
+    if (n <= 3) Log("nativeCall: native %016llX raised exception %08lx (argc %d)%s", t_hash, code, t_argc, n == 3 ? "; not called again for 10 s" : "");
     return t_ret;
 }
+EXPORT PUINT64 nativeCall() { return ShviNativeCall(true); }
 EXPORT UINT64* getGlobalPtr(int) { return nullptr; }             // script globals are not located yet
 EXPORT int getGameVersion() { return 1021; }                       // retail 1.0.2.1
 EXPORT void keyboardHandlerRegister(KeyboardHandler h) { EnterCriticalSection(&g_scriptLock); g_keyHandlers.push_back(h); LeaveCriticalSection(&g_scriptLock); }
@@ -782,10 +973,45 @@ EXPORT UINT64 shviNativeByName(const char* name)
     UINT64 h = _wcstoui64(val, nullptr, 16);
     if (!h) {
         for (auto& k : g_known) if (!strcmp(k.name, name)) { h = k.hash; break; }
+        if (!h) h = ShviTableHash(name);                                    // the names of the GTA VI NativeDB
         swprintf(val, 64, L"%016llX", h);
         WritePrivateProfileStringW(L"natives", key, h ? val : L"0", ini);     // keep the file a complete, readable list
     }
     return h && g_ready && g_byHash.count(h) ? h : 0;
+}
+// For the bridge (src/bridge.cpp) to the modules taken over from ViceHook.
+UINT8* ShviGameBase() { return g_base; }
+const wchar_t* ShviDataDir() { return g_dir; }
+void* ShviNativeHandler(UINT64 hash) { NativeRec* r = g_ready || g_base ? Find(hash) : nullptr; return r ? Reserve(r) : nullptr; }
+bool ShviIsTickNative(UINT64 hash) { NativeRec* t = g_tickRec; return t ? t->hash == hash : hash == 0x6471F11FF69D8A77ull; }
+int ShviNativeTotal() { return (int)g_nat.size(); }
+bool ShviNativeHandlerExists(UINT64 hash) { return g_ready && Find(hash); }
+bool ShviScriptCanWait() { return g_cur && GetCurrentThreadId() == g_scriptTid && GetCurrentFiber() == g_cur->fiber; }
+void ShviAskReload() { InterlockedExchange(&g_reloadAsked, 1); }
+int ShviModCount() { EnterCriticalSection(&g_scriptLock); int n = (int)g_modList.size(); LeaveCriticalSection(&g_scriptLock); return n; }
+int ShviModInfo(int i, wchar_t* name, int cap, DWORD* error)
+{
+    EnterCriticalSection(&g_scriptLock);
+    bool ok = i >= 0 && i < (int)g_modList.size();
+    if (ok) { wcsncpy_s(name, cap, g_modList[i].name.c_str(), _TRUNCATE); if (error) *error = g_modList[i].error; }
+    LeaveCriticalSection(&g_scriptLock);
+    return ok;
+}
+void ShviAddUnload(HMODULE m, void (*fn)()) { EnterCriticalSection(&g_scriptLock); g_unload.push_back({ m, fn }); LeaveCriticalSection(&g_scriptLock); }
+
+// The folder a mod's .asi lies in (a mod that can be reloaded runs from a copy, so GetModuleFileName is no help).
+EXPORT int shviModFolder(HMODULE module, wchar_t* out, int cap)
+{
+    if (!out || cap < 1) return 0;
+    *out = 0;
+    wchar_t p[MAX_PATH] = L"";
+    EnterCriticalSection(&g_scriptLock);
+    for (auto& m : g_modList) if (m.module == module) wcscpy_s(p, m.path.c_str());
+    LeaveCriticalSection(&g_scriptLock);
+    if (!*p) GetModuleFileNameW(module, p, MAX_PATH);
+    if (wchar_t* b = wcsrchr(p, L'\\')) *b = 0;
+    wcsncpy_s(out, cap, p, _TRUNCATE);
+    return (int)wcslen(out);
 }
 EXPORT const wchar_t* shviModsDir() { return g_mods; }
 EXPORT void shviLog(const char* text) { Log("[mod] %s", text ? text : ""); }
@@ -806,7 +1032,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = inst;
-        InitializeCriticalSection(&g_logLock); InitializeCriticalSection(&g_scriptLock);
+        InitializeCriticalSection(&g_logLock); InitializeCriticalSection(&g_scriptLock); InitializeCriticalSection(&g_armLock);
         GetModuleFileNameW(inst, g_root, MAX_PATH);
         wchar_t* slash = wcsrchr(g_root, L'\\'); if (slash) *slash = 0;
         swprintf(g_mods, MAX_PATH, L"%s\\mods", g_root); CreateDirectoryW(g_mods, nullptr);

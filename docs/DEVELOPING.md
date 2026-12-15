@@ -18,6 +18,8 @@ offers today — no more. If something you need is missing, open an issue.
 - [13. Debugging](#13-debugging)
 - [14. Localising your mod](#14-localising-your-mod)
 - [15. Porting from ScriptHookV](#15-porting-from-scripthookv)
+- [16. The ViceHook API (since 0.10)](#16-the-vicehook-api-since-010)
+- [17. Lua mods](#17-lua-mods)
 
 ## 1. What a mod is
 
@@ -334,7 +336,7 @@ flag and act on it in your script (see the example in [section 11](#11-a-complet
 Most of GTA VI's natives have no known name yet. ScriptHookVI records what the game's own scripts call so
 you can find them.
 
-While `trace=1` (the default), for `trace_minutes` after the tick is installed, the core writes two files to
+While `trace=1` (off by default since 0.10: set it in `ScriptHookVI.ini`), for `trace_minutes` after the tick is installed, the core writes two files to
 `<game>\mods\ScriptHookVI\` (updated every 10 seconds):
 
 **`ScriptHookVI_trace.tsv`** — one line per native the game called at least once:
@@ -364,7 +366,7 @@ the log.
 
 A typical session:
 
-1. Make sure `trace=1`. Start the game and get into the world.
+1. Set `trace=1` in `ScriptHookVI.ini`. Start the game and get into the world.
 2. Open the trainer, *Record* page. Select the marker for what you are about to do (for example
    *1: picking up a weapon*), then do it in the game. Repeat a few times, a few seconds apart.
 3. Close the game (or wait 10 s) and open `ScriptHookVI_events.tsv` in a spreadsheet.
@@ -538,3 +540,66 @@ The API has the same shape, so the structure of a GTA V mod carries over: `scrip
 - **No drawing natives yet**: draw your UI in your own window like the trainer does, or log.
 - `getGlobalPtr` returns `nullptr`; `getGameVersion` returns `1021`.
 - Build with `/MT` ([section 3](#why-mt-is-required)).
+
+## 16. The ViceHook API (since 0.10)
+
+ScriptHookVI 0.10 includes the engine side of [ViceHook](https://github.com/0x000NULL/vicehook) (MIT) and
+exports its functions under the same names and with the same meaning. `sdk/main.h` declares them all. A mod
+written for ViceHook's SDK builds against ScriptHookVI: use ViceHook's own headers with `ScriptHookVI.lib`, or
+ours.
+
+**Native names.** `sdk/natives.h` names all 6,829 natives of title build 930.048.020 (from the GTA VI native
+database, CC BY 4.0), in namespaces, with argument types:
+
+```cpp
+#include "main.h"
+#include "nativecaller.h"   // vh::invoke
+#include "natives.h"
+
+Entity me = PLAYER::PLAYER_PED_ID();
+Vector3 at = ENTITY::GET_ENTITY_COORDS(me, TRUE);
+```
+
+The comment above each native says how well it is known: verified in game, inferred, or only a guide name.
+`shviNativeByName` also resolves these names now.
+
+| Group | Functions | Notes |
+| --- | --- | --- |
+| Drawing | `drawRect`, `drawText`, `getTextWidth`, `createTexture`, `drawImage`, `showNotification` | Positions are fractions of the game window (0..1), colours `0xRRGGBBAA`. Drawing lasts one frame: draw every frame. `createTexture` reads what Windows can decode: png, jpg, bmp, gif, and webp where Windows has its WebP codec (Windows 11 does). |
+| Spawning | `spawnObject`, `spawnVehicle`, `spawnPed`, `giveWeapon` | 64-bit model keys; `trainer/data/spawnlist.h` lists about 15,000. FALSE = the game refused, the log says why. |
+| Map markers | `mapMarkerAdd`, `mapMarkerAddForEntity`, `mapMarkerMove`, `mapMarkerRemove`, `mapMarkerName` | |
+| Vehicle parts | `getVehicleParts`, `addVehiclePart`, `removeVehiclePart` | 32-bit ids of the game's part catalogue; a part replaces the one in its slot. |
+| Input | `blockGameInput`, `blockGameKey`, `keyToText`, `getPadState`, `shviKeyDown` | A block lasts one frame. `shviKeyDown` works on any thread, sees keys that are blocked for the game, and is 0 while the console is open. |
+| Story | `addStoryCash`, `flowRun`, `getFlowState`, `setFlowRunning`, `getFlowActiveNodes` | These change the player's progress: ask the player first. |
+| Saves | `holdGameSaves`, `dropHeldSaves`, `autosaveRunning` | Holds the game's own saves while something that must not be saved is going on. |
+| Watching natives | `nativeWatch(id, fn)` | `fn` is called after each call the game's scripts make to that native, on the game's thread: return at once and call no natives from it. |
+| Phone | `phoneAppAdd`, `phoneAppRemove`, `phoneAppShown` | Tiles on the in-game phone. |
+| About | `nativeExists`, `getNativeCount`, `getGameBase`, `getGameBuildName`, `gameStoryKnown`, `getLayerName`, `getLogPath`, `gameInView`, `logLine`, `setPerfLog`, `getHookVersion`, `getHookBuild` | `getLayerName` gives the runtime's exe: `darner.exe`, `larp.exe`, `victory-amd.exe`. |
+| Keys and mods | `getHookKey`, `setHookKey`, `requestPluginReload`, `unloadHandlerRegister`, `getPluginCount`, `getPluginInfo`, `shviModFolder` | `shviModFolder` gives the folder the mod's `.asi` is in. |
+
+**The native console.** `F11` (`console_key` in `ScriptHookVI.ini`) opens a console over the game. Type a
+native's name and its arguments to call it; `help` lists the commands, among them a call tracer
+(`ScriptHookVI_calls.log`) and `flow` for the story.
+
+**Reloading a mod while the game runs.** A mod that exports a function named `ShviHotReload` is loaded from a
+copy in `%TEMP%\ScriptHookVI`, so its own file stays free and can be rebuilt. `reload_key` in
+`ScriptHookVI.ini` (or `requestPluginReload()`) unloads and loads such mods again; the handler given to
+`unloadHandlerRegister` runs first. Every other mod stays loaded until the game ends, because a mod with
+threads or hooks of its own would crash the game when unloaded.
+
+```cpp
+extern "C" __declspec(dllexport) void ShviHotReload() {}   // only its presence counts
+```
+
+**When mods run.** Mods tick once per game frame, on the game script thread that calls in on most frames. A
+native that faults three times in a row is skipped for 10 seconds, and the log says so.
+
+## 17. Lua mods
+
+NativeTrainerVI runs Lua 5.4 mods, compatible with ViceMenu's: each is a folder
+`mods\NativeTrainerVI\scripts\<name>\` with a `main.lua` and an optional `manifest.ini`. They get pages in the
+trainer, hotkeys, a function per frame, every native by name (`vh.native("PLAYER::PLAYER_PED_ID")`),
+spawning, vehicle parts, and files in their own folder, in a sandbox with a memory and instruction limit.
+The full API is in [LUA-API.md](LUA-API.md) (ViceHook's, MIT); in NativeTrainerVI, read "ViceMenu" there as
+the trainer, `ViceHook.log` as `ScriptHookVI.log`, and `scripts\` as `mods\NativeTrainerVI\scripts\`.
+`examples/lua/hello/main.lua` is a small example.

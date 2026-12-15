@@ -1,0 +1,142 @@
+#pragma once
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+void vhLog(const char* fmt, ...);
+
+// core.cpp
+struct NativeInfo {
+    uint64_t id;
+    const char* name;
+    const char* params;  // one letter per parameter: i int, h hash, f float, b bool, a any, e entity, v vector3
+    const char* ret;     // "" none, a parameter letter, or "cN" for N raw cells
+    const char* confidence;
+};
+struct NativeContext {
+    uint64_t* args;
+    uint64_t* ret;
+    int32_t argc;
+    int32_t retc;
+};
+using Handler = void (*)(NativeContext*);
+const NativeInfo* nativeInfo(uint64_t id);
+const NativeInfo* nativeByName(const std::string& upper);
+const NativeInfo* nativeTable(size_t* count);
+void* nativeHandler(uint64_t id);  // the bound handler (hooks may sit in front of it), or null
+bool scriptCanWait();               // a script fiber runs on the tick thread (not an unload handler)
+bool nativeHooked(uint64_t id);    // ViceHook's own tick hook is on this native
+uint8_t* gameBase();
+const std::wstring& vhDir();       // folder of ViceHook.dll
+void requestReload();              // plugins reload at the end of this tick
+std::string hookKeyText(int which);  // ViceHook's VH_KEY_* key by name: "`", "Insert", "0", "none"
+extern thread_local bool t_ours;   // set while ViceHook or a plugin is the caller: the tracer skips those calls
+int cellsOf(const char* type);     // cells a parameter or return type takes
+// The game builds ViceHook knows (core.cpp kBuilds).
+struct BuildInfo { uint32_t timestamp; const char* name; bool story; };
+const BuildInfo* knownBuild();     // this game's row, or nullptr for a build ViceHook does not know
+bool storyLayoutKnown();           // flow, cash and tasktypes know this build's script programs
+
+// Timings: with ViceHook.ini [debug] perf_log=1, or a plugin's setPerfLog(TRUE), the game thread's share (keys and
+// pads, plugins, the end of the frame) is timed and logged every 10 s.
+extern std::atomic<bool> g_perfLog;
+double perfMs();  // a steady clock in milliseconds (QueryPerformanceCounter)
+struct PerfStat {
+    double sum = 0, max = 0;
+    long n = 0;
+    void add(double ms) {
+        sum += ms;
+        if (ms > max) max = ms;
+        n++;
+    }
+    double avg() const { return n ? sum / n : 0; }
+};
+
+// overlay.cpp
+void overlayStart();
+void overlaySnapshot();    // the next overlay frame drawn is saved as ViceOverlay.png
+void overlayBeginFrame();  // script thread, before scripts run
+void overlayToasts();      // script thread: adds the notifications still showing to this frame
+void overlayEndFrame();    // script thread, after: publishes the frame's draw list
+bool overlayGameInView();  // ours in front, or the game in plain view with another program in front (pads count then)
+
+// input.cpp
+void inputStart();         // after MH_Initialize
+bool keyDownRaw(int vk);   // never blocked
+WORD padButtonsRaw();      // XINPUT_GAMEPAD_* of every pad (XInput and the layer's SDL 3), never blocked
+uint8_t padTriggersRaw();  // bit 0 left, bit 1 right trigger pressed
+void inputEndFrame();
+PerfStat inputPerfTake();  // the pad polling timed since the last call (perf_log)
+void inputKeySourceForTest(SHORT(WINAPI* fn)(int));  // tests only: stands in for the original GetAsyncKeyState
+void saveGiveUpForTest(DWORD ms);  // tests only: how long a refused held save is retried (trace.cpp)
+
+int nativeLastFault();             // the exception code of the last nativeCall, 0 when it returned
+uint64_t* nativeCallUncounted(); // nativeCall for the console: no fault cutoff, its faults don't count
+
+// console.cpp
+void consoleStart();
+bool consoleOpen();
+void consoleToggle();
+void consoleKey(int vk);   // a key went down while the console is open
+void consolePrint(const std::string& line);
+// Cells as the types say (a parameter letter string, or a return type); raw hex when the cells don't fit.
+std::string formatCells(const char* types, const uint64_t* cells, int count);
+std::vector<std::string> consoleTokens(const std::string& line);
+// Argument cells for a native's parameter letters from args[first..]. Words that need the game
+// (me, veh, here, $1, &0) go through lookup, which fills up to two cells or returns false.
+bool consoleArgs(const char* params, const std::vector<std::string>& args, size_t first,
+                 const std::function<bool(const std::string& word, char type, uint64_t out[2])>& lookup,
+                 std::vector<uint64_t>& cells, std::string& error);
+
+// patterns.cpp: engine functions and globals that are not natives, found by byte pattern (none by fixed address)
+enum EnginePattern { P_PIN, P_UNPIN, P_SCRIPT_CALL, P_NEWOBJ, P_YOUNG_SPACE, P_OLD_SPACE, P_AUTOSAVE_JOB, P_COUNT };
+struct PatternResult {
+    const char* name;
+    uint8_t* at;  // the function or global; null unless the pattern matched exactly once
+    int matches;  // in the image's executable sections (at most 16 counted)
+};
+void patternsResolve(uint8_t* base);  // searches the image at BASE; logs each result
+const PatternResult& pattern(EnginePattern p);
+// "" when every pattern in NEED resolved, else a line saying which did not (the feature is off).
+std::string patternNeed(std::initializer_list<EnginePattern> need);
+
+// spawn.cpp: the game's TLS slot, found rather than assumed (it differs between VIctory runs and darner)
+uint64_t vhScriptProgram();  // the calling script program, or 0
+uint8_t* vhGameBlock();      // the game's TLS block for this thread, or null
+
+// vehparts.cpp: what the add-a-part native's code says (addresses in the game; offsets in its part component)
+struct VehPartsCode {
+    uint8_t *lock, *lockFn, *unlockFn;  // the natives' lock and its two functions
+    uint8_t* lookup;                    // entity -> object
+    uint32_t objId;                     // offset of the object's component id
+    uint8_t* comp;                      // component id -> part component
+    uint8_t *catalogue, *recordBase;    // globals: the part catalogue, the base its record offsets add to
+    uint8_t* apply;                     // puts one catalogue record on
+    uint8_t* remove;                    // takes a part off by id (the remove-a-part native's)
+    uint32_t count, list, pendingAdd, pendingRemove;
+};
+bool vehPartsDecode(uint8_t* addPartHandler, uint8_t* removePartHandler, VehPartsCode* out, const char** why);
+
+// trace.cpp: each returns a line for the console
+std::string traceNatives(const std::string& pattern);  // a NAME, a NAME_PREFIX*, or 0x<id>
+std::string traceCountStart(int seconds);
+std::string traceFindStart(const std::vector<std::string>& values);  // log calls passing or returning a value
+std::string traceStop();
+std::string traceStatus();
+void watchersDrop();       // script thread, a reload: forgets every plugin's nativeWatch watcher
+void mapMarkersDrop();     // script thread, a reload: removes every marker of mapMarkerAdd and mapMarkerAddForEntity
+void mapMarkersTick();     // script thread: moves each marker of mapMarkerAddForEntity to its entity
+void traceTick();          // script thread: ends a count when its time is up
+
+// flow.cpp: the console's "flow" command (story flow runner and controller: status, nodes, post a node event,
+// stop/start, the game's flow jump)
+std::vector<std::pair<std::string, bool>> flowCommand(const std::vector<std::string>& t);
+std::string storyCash();   // script fiber: runs the "playercash" story cheat; "" or why not
+void phoneAppsDrop();      // script thread, a reload: forgets every plugin's phoneAppAdd tile
+int phoneListCount(uint64_t list, uint32_t* lastId);  // selftest: the app list's shape check
+void flowTick();           // script thread: reports a flow jump's outcome when the controller is no longer busy

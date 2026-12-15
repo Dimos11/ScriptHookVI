@@ -49,6 +49,96 @@ static inline void WAIT(DWORD time) { scriptWait(time); }
 struct Entity { UINT64 type; UINT64 id; bool valid() const { return type != 0; } };
 struct Vector3 { float x, y, z, w; };
 
+// --- The functions ScriptHookVI shares with ViceHook (same names and meaning, so a mod's source builds for either).
+// Unless noted: script thread only, and they need a script fiber. Positions and sizes on screen are fractions of the
+// window (0..1), colours 0xRRGGBBAA. Details: docs/DEVELOPING.md.
+
+// Drawing lasts one frame: draw again every frame.
+IMPORT void drawRect(float x, float y, float w, float h, uint32_t rgba);
+IMPORT void drawText(const char* utf8, float x, float y, float size, uint32_t rgba, int align);   // align: 0 left, 1 centre, 2 right
+IMPORT float getTextWidth(const char* utf8, float size);
+IMPORT int createTexture(const char* utf8Path);                                                   // png/jpg/bmp/gif; -1 = not found
+IMPORT void drawImage(int texture, float x, float y, float w, float h, float opacity);            // h <= 0 keeps the aspect ratio
+IMPORT void showNotification(const char* utf8);                                                   // any thread
+
+// Spawning. Model keys are 64-bit (trainer/data/spawnlist.h lists ~15,000); heading in degrees. FALSE = refused, see the log.
+IMPORT BOOL spawnObject(uint64_t modelKey, Vector3 pos, Entity* out);
+IMPORT BOOL spawnVehicle(uint64_t modelKey, Vector3 pos, float heading, Entity* out);
+IMPORT BOOL spawnPed(uint64_t modelKey, Vector3 pos, float heading, Entity* out);
+IMPORT BOOL giveWeapon(Entity ped, uint32_t weaponKey);
+
+// Markers on the map and the minimap.
+#define VH_MARKER_WAYPOINT 0x85C4987Bu
+#define VH_MARKER_FRIENDLY 0xFAAB68A9u
+#define VH_MARKER_OBJECTIVE 0x1857A152u
+#define VH_MARKER_SAFEHOUSE 0xFA79D23Fu
+IMPORT int mapMarkerAdd(Vector3 pos, uint32_t style);                  // marker id, 0 = none made
+IMPORT int mapMarkerAddForEntity(Entity entity, uint32_t style);       // follows the entity
+IMPORT BOOL mapMarkerMove(int id, Vector3 pos);
+IMPORT BOOL mapMarkerRemove(int id);
+IMPORT BOOL mapMarkerName(int id, uint32_t label);
+
+// Vehicle parts (paint, rims, engine, ...): 32-bit ids of the game's part catalogue. A part replaces the one in its slot.
+IMPORT int getVehicleParts(Entity vehicle, uint32_t* out, int cap);    // how many it has, -1 = cannot tell
+IMPORT BOOL addVehiclePart(Entity vehicle, uint32_t part);
+IMPORT BOOL removeVehiclePart(Entity vehicle, uint32_t part);
+
+// Keyboard and pads. A block lasts until the end of the frame: ask again every frame.
+#define VH_BLOCK_KEYBOARD 1
+#define VH_BLOCK_PAD_NAV 2
+IMPORT void blockGameInput(uint32_t what);
+IMPORT void blockGameKey(int vk);
+IMPORT int keyToText(DWORD vk, char* out, int cap);                    // the characters a key types on the user's layout
+typedef struct VhPad { WORD buttons; BYTE leftTrigger, rightTrigger; SHORT thumbLX, thumbLY, thumbRX, thumbRY; } VhPad;
+IMPORT BOOL getPadState(VhPad* out);                                   // XInput pads and, where the game runs on SDL 3, its pads
+IMPORT int shviKeyDown(int vk);                                        // any thread: is the key down, even if blocked for the game; 0 while the console is open
+
+// Story. These change the player's progress: ask the player first.
+IMPORT BOOL addStoryCash();                                            // +$250,000, the game's own cheat
+IMPORT int flowRun(const char* line, char* out, int cap);              // the console's "flow" command
+typedef struct VhFlow { BOOL running, ticking, busy; int activeNodes; } VhFlow;
+IMPORT BOOL getFlowState(VhFlow* out);
+IMPORT BOOL setFlowRunning(BOOL run);
+IMPORT int getFlowActiveNodes(uint32_t* out, int cap);
+
+// Saves: holds the game's own saves for 'ms' more; returns the ones waiting (bits), 0xFFFFFFFF = cannot hold.
+IMPORT uint32_t holdGameSaves(DWORD ms);
+IMPORT void dropHeldSaves(uint32_t bits);
+IMPORT int autosaveRunning();
+
+// Called after every call the game's scripts make to a native, on the game's thread: return at once, call no natives.
+typedef void (*NativeWatcher)(uint64_t id, const uint64_t* args, int argc, const uint64_t* ret);
+IMPORT BOOL nativeWatch(uint64_t id, NativeWatcher watcher);
+
+// Tiles on the in-game phone.
+IMPORT BOOL phoneAppAdd(uint32_t id, uint64_t icon);
+IMPORT BOOL phoneAppRemove(uint32_t id);
+IMPORT int phoneAppShown(uint32_t id);
+
+// About the game and the hook.
+IMPORT BOOL nativeExists(uint64_t id);
+IMPORT int getNativeCount();
+IMPORT void* getGameBase();
+IMPORT int getGameBuildName(char* out, int cap);
+IMPORT bool gameStoryKnown();
+IMPORT int getLayerName(char* out, int cap);                           // the runtime's exe: darner.exe, larp.exe, victory-amd.exe, ...
+IMPORT int getLogPath(char* out, int cap);
+IMPORT BOOL gameInView();
+IMPORT void logLine(const char* utf8);
+IMPORT void setPerfLog(BOOL on);
+#define VH_KEY_CONSOLE 0
+#define VH_KEY_RELOAD 1
+IMPORT int getHookKey(int which);
+IMPORT BOOL setHookKey(int which, int vk);
+
+// Reloading while the game runs: only for mods that export "ShviHotReload" (see DEVELOPING.md).
+IMPORT void requestPluginReload();
+IMPORT void unloadHandlerRegister(HMODULE module, void (*handler)());
+IMPORT int getPluginCount();
+IMPORT int getPluginInfo(int index, char* name, int cap, uint32_t* error);
+IMPORT int shviModFolder(HMODULE module, wchar_t* out, int cap);       // the folder the mod's .asi lies in
+
+
 static inline void nativePush(Entity e) { nativePush64(e.type); nativePush64(e.id); }
 static inline void nativePush(Vector3 v) { UINT64 q[2]; memcpy(q, &v, 16); nativePush64(q[0]); nativePush64(q[1]); }
 static inline void nativePush(float f) { UINT64 v = 0; memcpy(&v, &f, 4); nativePush64(v); }
